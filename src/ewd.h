@@ -1,12 +1,12 @@
-/* garmon — WebKit remote-inspector monitor daemon. Shared declarations. */
+/* epiphany-webkit-debug — WebKit remote-inspector monitor daemon. Shared declarations. */
 #pragma once
 
 #include <glib.h>
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>
 
-#ifndef GARMON_VERSION
-#define GARMON_VERSION "dev"
+#ifndef EWD_VERSION
+#define EWD_VERSION "dev"
 #endif
 
 typedef struct Device Device;
@@ -44,6 +44,7 @@ typedef struct {
     int stall_timeout;         /* s: unanswered liveness ping => "stall" event; 3x => reconnect */
     int ping_interval;         /* s: 0 disables ping */
     int retention_days;        /* 0 = keep forever */
+    int cache_mb;              /* memory budget for parsed sessions served to the UI */
     gboolean daemonize;
     char *pidfile;
     char *log_level;
@@ -75,8 +76,8 @@ double jobj_num(JsonObject *o, const char *member, double def);
 JsonObject *jobj_obj(JsonObject *o, const char *member);
 JsonArray *jobj_arr(JsonObject *o, const char *member);
 gboolean jobj_bool(JsonObject *o, const char *member, gboolean def);
-void garmon_log_init(gboolean use_syslog, const char *level);
-void garmon_log_set_level(const char *level);
+void ewd_log_init(gboolean use_syslog, const char *level);
+void ewd_log_set_level(const char *level);
 
 /* A record is one NDJSON line: {"k":"<kind>","t":<time>, ...} */
 typedef struct {
@@ -135,6 +136,7 @@ int device_command(Device *d, const char *session_id, const char *what, GError *
 void device_send_to_backend(Device *d, guint64 conn_id, guint64 target_id, const char *json);
 void device_target_detached(Device *d, Target *t);
 void device_request_reconnect(Device *d, const char *reason);
+void device_mark_healthy(Device *d);
 void device_notify_changed(Device *d);
 
 /* ---- target (target.c) ------------------------------------------------- */

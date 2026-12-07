@@ -1,6 +1,6 @@
 /* Parses session NDJSON files (incrementally, so live sessions are cheap to re-query)
  * and answers range queries with min/max/avg downsampling for the UI. */
-#include "garmon.h"
+#include "ewd.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -37,6 +37,7 @@ typedef struct {
     Series mem, cpu, lat, wsr, script;
     GHashTable *threads;   /* name -> GArray<double>, aligned with cpu.t (NaN padded) */
     GPtrArray *events;     /* Event* */
+    gsize event_bytes;
     GHashTable *counts;    /* kind -> GUINT count */
 } Cache;
 
@@ -168,6 +169,7 @@ static void ingest_line(Cache *c, JsonParser *parser, const char *line, gsize le
         e->low = !strcmp(k, "net") || !strcmp(k, "ws_hs") || (!strcmp(k, "gc") && !g_strcmp0(jobj_str(o, "type"), "partial"));
         e->json = g_strndup(line, len);
         g_ptr_array_add(c->events, e);
+        c->event_bytes += sizeof(Event) + len + strlen(k) + 32;
     }
 }
 
@@ -207,6 +209,45 @@ static gboolean cache_update(Cache *c, GError **error)
     return TRUE;
 }
 
+static gsize series_bytes(const Series *s)
+{
+    return (gsize)s->t->len * sizeof(double) * (1 + s->nv);
+}
+
+/* Approximate heap use of one parsed session. */
+static gsize cache_bytes(Cache *c)
+{
+    gsize b = sizeof(Cache) + c->partial->allocated_len;
+    b += series_bytes(&c->mem) + series_bytes(&c->cpu) + series_bytes(&c->lat) + series_bytes(&c->wsr) +
+         series_bytes(&c->script);
+    b += (gsize)g_hash_table_size(c->threads) * c->cpu.t->len * sizeof(double);
+    return b + c->event_bytes;
+}
+
+/* Keep the total under --cache-mb by dropping the least recently used sessions (never `keep`,
+ * the one being served; a single session bigger than the budget stays until another is used). */
+static void cache_trim(Cache *keep)
+{
+    gsize budget = (gsize)cfg->cache_mb << 20;
+    for (;;) {
+        gsize total = 0;
+        Cache *old = NULL;
+        GHashTableIter hi;
+        gpointer k, v;
+        g_hash_table_iter_init(&hi, caches);
+        while (g_hash_table_iter_next(&hi, &k, &v)) {
+            Cache *c = v;
+            total += cache_bytes(c);
+            if (c != keep && (!old || c->used < old->used))
+                old = c;
+        }
+        if (total <= budget || !old)
+            return;
+        g_debug("store: cache %zu MB over budget, dropping %s", total >> 20, old->id);
+        g_hash_table_remove(caches, old->id);
+    }
+}
+
 static Cache *cache_get(const char *id, GError **error)
 {
     Cache *c = g_hash_table_lookup(caches, id);
@@ -233,6 +274,7 @@ static Cache *cache_get(const char *id, GError **error)
     c->used = g_get_monotonic_time();
     if (!cache_update(c, error))
         return NULL;
+    cache_trim(c);
     return c;
 }
 
@@ -387,8 +429,10 @@ char *store_series(const char *id, double from, double to, double last, int poin
     if (!c)
         return NULL;
     if (last > 0 && !isfinite(from) && isfinite(c->tmax)) {
+        /* a fixed-width window: when there is less data than that, the left part stays empty
+         * rather than the data being stretched across the chart */
         to = c->tmax;
-        from = MAX(c->tmax - last, isfinite(c->tmin) ? c->tmin : c->tmax - last);
+        from = c->tmax - last;
     }
     if (!isfinite(from))
         from = isfinite(c->tmin) ? c->tmin : 0;

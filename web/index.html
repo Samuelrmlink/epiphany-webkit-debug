@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>garmon</title>
+<title>epiphany-webkit-debug</title>
 <link rel="stylesheet" href="vendor/uPlot.min.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">garmon <span class="sub">WebKit inspector monitor</span></div>
+  <div class="brand">epiphany-webkit-debug <span class="sub">WebKit inspector monitor</span></div>
   <div class="top-actions">
-    <span id="conn" class="badge bad" title="Connection to the garmon daemon">offline</span>
+    <span id="conn" class="badge bad" title="Connection to the epiphany-webkit-debug daemon">offline</span>
     <button id="pauseAll" class="ghost" title="Release all inspector connections (so Epiphany can attach)">Pause all</button>
     <button id="resumeAll" class="ghost">Resume all</button>
   </div>
@@ -67,7 +67,7 @@
           <a id="rawBtn" class="button ghost" download>Download NDJSON</a>
         </div>
       </div>
-      <div class="hint">Drag across a chart to zoom, scroll the wheel to zoom around the cursor, double-click to show everything.</div>
+      <div class="hint">Drag across a chart to zoom in, <b>Ctrl</b> + scroll to zoom around the cursor, <b>Shift</b> + scroll to pan, double-click to show everything.</div>
       <div id="stats" class="stats"></div>
       <div class="charts">
         <div class="chart-box"><h3>Memory <span class="h3sub">by category (stacked)</span></h3><div id="cMem"></div></div>

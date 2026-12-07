@@ -1,5 +1,5 @@
 /* Session files (append-only NDJSON, one per target attach) and the session index. */
-#include "garmon.h"
+#include "ewd.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -314,7 +314,9 @@ void sessions_init(void)
     scan_all();
     g_message("data dir %s: %u existing session(s)", cfg->data_dir, g_hash_table_size(index_tbl));
     write_index(NULL);
-    flush_id = g_timeout_add(1000, on_flush, NULL);
+    /* Hand buffered records to the OS and tell the UI to redraw. WebKit samples memory and CPU
+     * every 500 ms, so 250 ms keeps charts within a quarter second of the device. */
+    flush_id = g_timeout_add(250, on_flush, NULL);
     fsync_id = g_timeout_add_seconds(10, on_fsync, NULL);
     on_retention(NULL);
     retention_id = g_timeout_add_seconds(3600, on_retention, NULL);
@@ -382,7 +384,7 @@ Session *session_open(const char *device, const char *device_addr, guint64 conn_
     rec_str(&r, "name", target_name);
     rec_str(&r, "url", target_url);
     rec_raw(&r, "caps", caps_json);
-    rec_str(&r, "garmon", GARMON_VERSION);
+    rec_str(&r, "tool_version", EWD_VERSION);
     char *line = rec_end(&r);
     fputs(line, s->fp);
     fputc('\n', s->fp);

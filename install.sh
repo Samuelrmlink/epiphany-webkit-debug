@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build garmon, install it, register it as a system service, enable it and start it.
+# Build epiphany-webkit-debug, install it, register it as a system service, enable it and start it.
 #
 #   ./install.sh                 # build, install to /usr/local, enable + start, open firewall port
 #   ./install.sh --no-start      # install and enable, but don't start now
@@ -7,16 +7,16 @@
 #
 # Run as your normal user: it builds unprivileged, then re-runs itself with sudo for the
 # install. Re-running it upgrades in place (the service is stopped, replaced and restarted;
-# /etc/garmon/garmon.conf and recorded data are kept).
+# /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf and recorded data are kept).
 set -euo pipefail
 
 SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BUILD_DIR="$SRC_DIR/build"
 SYSCONF=/etc
-STATE_FILE=$SYSCONF/garmon/.install-state       # read by uninstall.sh
-MANIFEST_COPY=$SYSCONF/garmon/.install-manifest
-CONF=$SYSCONF/garmon/garmon.conf
-DATA_DIR=/var/lib/garmon
+STATE_FILE=$SYSCONF/epiphany-webkit-debug/.install-state       # read by uninstall.sh
+MANIFEST_COPY=$SYSCONF/epiphany-webkit-debug/.install-manifest
+CONF=$SYSCONF/epiphany-webkit-debug/epiphany-webkit-debug.conf
+DATA_DIR=/var/lib/epiphany-webkit-debug
 
 PREFIX=/usr/local
 INIT=auto          # auto | systemd | sysv
@@ -32,7 +32,7 @@ usage() {
     cat <<EOF
 Usage: $0 [options]
 
-  --prefix DIR       install prefix (default: /usr/local -> /usr/local/bin/garmon)
+  --prefix DIR       install prefix (default: /usr/local -> /usr/local/bin/epiphany-webkit-debug)
   --init TYPE        service manager: auto (default), systemd or sysv
   --no-build         don't (re)build; install what is already in ./build
   --no-enable        register the service but don't enable it at boot
@@ -109,7 +109,7 @@ if [ $DO_BUILD = 1 ]; then
     fi
 fi
 
-[ -x "$BUILD_DIR/garmon" ] || die "$BUILD_DIR/garmon not found; build first (drop --no-build)"
+[ -x "$BUILD_DIR/epiphany-webkit-debug" ] || die "$BUILD_DIR/epiphany-webkit-debug not found; build first (drop --no-build)"
 # The prefix baked into the unit/init file must match where we install.
 if [ $DRY_RUN = 0 ]; then
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" -DCMAKE_INSTALL_PREFIX="$PREFIX" >/dev/null
@@ -118,18 +118,18 @@ fi
 # ---- install --------------------------------------------------------------------
 service_active() {
     case "$INIT" in
-        systemd) systemctl is-active --quiet garmon 2>/dev/null ;;
-        sysv)    [ -x $SYSCONF/rc.d/init.d/garmon ] && $SYSCONF/rc.d/init.d/garmon status >/dev/null 2>&1 ;;
+        systemd) systemctl is-active --quiet epiphany-webkit-debug 2>/dev/null ;;
+        sysv)    [ -x $SYSCONF/rc.d/init.d/epiphany-webkit-debug ] && $SYSCONF/rc.d/init.d/epiphany-webkit-debug status >/dev/null 2>&1 ;;
     esac
 }
 
 WAS_RUNNING=0
 if service_active; then
     WAS_RUNNING=1
-    say "Stopping running garmon for the upgrade"
+    say "Stopping running epiphany-webkit-debug for the upgrade"
     case "$INIT" in
-        systemd) run systemctl stop garmon ;;
-        sysv)    run $SYSCONF/rc.d/init.d/garmon stop ;;
+        systemd) run systemctl stop epiphany-webkit-debug ;;
+        sysv)    run $SYSCONF/rc.d/init.d/epiphany-webkit-debug stop ;;
     esac
 fi
 
@@ -141,20 +141,20 @@ if [ $DRY_RUN = 0 ]; then
     [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER": "$BUILD_DIR/install_manifest.txt" 2>/dev/null || true
 fi
 
-say "Creating the garmon system user"
-if id garmon >/dev/null 2>&1; then
-    echo "    user garmon already exists"
+say "Creating the epiphany-webkit-debug system user"
+if id epiphany-webkit-debug >/dev/null 2>&1; then
+    echo "    user epiphany-webkit-debug already exists"
 elif command -v systemd-sysusers >/dev/null; then
-    run systemd-sysusers $SYSCONF/sysusers.d/garmon.conf
+    run systemd-sysusers $SYSCONF/sysusers.d/epiphany-webkit-debug.conf
 else
     run useradd --system --home-dir $DATA_DIR --no-create-home \
-        --shell /sbin/nologin --comment "garmon WebKit inspector monitor" garmon
+        --shell /sbin/nologin --comment "epiphany-webkit-debug WebKit inspector monitor" epiphany-webkit-debug
 fi
 
 # Data dir (systemd's StateDirectory= would create it too; SysV needs it).
-run install -d -m 0750 -o garmon -g garmon $DATA_DIR
+run install -d -m 0750 -o epiphany-webkit-debug -g epiphany-webkit-debug $DATA_DIR
 # Config may hold an auth-token: root-owned, readable by the service group only.
-run chown root:garmon "$CONF"
+run chown root:epiphany-webkit-debug "$CONF"
 run chmod 0640 "$CONF"
 
 # ---- register the service ------------------------------------------------------
@@ -162,26 +162,26 @@ say "Registering the $INIT service"
 case "$INIT" in
     systemd)
         run systemctl daemon-reload
-        if [ $DO_ENABLE = 1 ]; then run systemctl enable garmon
-        else run systemctl disable garmon 2>/dev/null || true; fi
+        if [ $DO_ENABLE = 1 ]; then run systemctl enable epiphany-webkit-debug
+        else run systemctl disable epiphany-webkit-debug 2>/dev/null || true; fi
         ;;
     sysv)
         if command -v chkconfig >/dev/null; then
-            run chkconfig --add garmon
-            if [ $DO_ENABLE = 1 ]; then run chkconfig garmon on; else run chkconfig garmon off; fi
+            run chkconfig --add epiphany-webkit-debug
+            if [ $DO_ENABLE = 1 ]; then run chkconfig epiphany-webkit-debug on; else run chkconfig epiphany-webkit-debug off; fi
         elif command -v update-rc.d >/dev/null; then
-            run ln -sf $SYSCONF/rc.d/init.d/garmon /etc/init.d/garmon
-            if [ $DO_ENABLE = 1 ]; then run update-rc.d garmon defaults; fi
+            run ln -sf $SYSCONF/rc.d/init.d/epiphany-webkit-debug /etc/init.d/epiphany-webkit-debug
+            if [ $DO_ENABLE = 1 ]; then run update-rc.d epiphany-webkit-debug defaults; fi
         else
-            warn "neither chkconfig nor update-rc.d found; enable $SYSCONF/rc.d/init.d/garmon by hand"
+            warn "neither chkconfig nor update-rc.d found; enable $SYSCONF/rc.d/init.d/epiphany-webkit-debug by hand"
         fi
         ;;
 esac
 
 # ---- firewall ------------------------------------------------------------------
 PORT=""
-[ -r "$CONF" ] && PORT=$(sed -n '/^\[garmon\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$CONF" | head -n1)
-[ -z "$PORT" ] && [ -r "$SRC_DIR/dist/garmon.conf" ] && PORT=$(sed -n '/^\[garmon\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$SRC_DIR/dist/garmon.conf" | head -n1)
+[ -r "$CONF" ] && PORT=$(sed -n '/^\[epiphany-webkit-debug\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$CONF" | head -n1)
+[ -z "$PORT" ] && [ -r "$SRC_DIR/dist/epiphany-webkit-debug.conf" ] && PORT=$(sed -n '/^\[epiphany-webkit-debug\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$SRC_DIR/dist/epiphany-webkit-debug.conf" | head -n1)
 PORT=${PORT:-9480}
 FW_PORT=""
 if [ $DO_FIREWALL = 1 ] && command -v firewall-cmd >/dev/null &&
@@ -211,32 +211,32 @@ fi
 
 # ---- start ---------------------------------------------------------------------
 if [ $DO_START = 1 ] || [ $WAS_RUNNING = 1 ]; then
-    say "Starting garmon"
+    say "Starting epiphany-webkit-debug"
     case "$INIT" in
-        systemd) run systemctl start garmon ;;
-        sysv)    run $SYSCONF/rc.d/init.d/garmon start ;;
+        systemd) run systemctl start epiphany-webkit-debug ;;
+        sysv)    run $SYSCONF/rc.d/init.d/epiphany-webkit-debug start ;;
     esac
     if [ $DRY_RUN = 0 ]; then
         sleep 1
-        service_active || die "garmon failed to start; see: $( [ $INIT = systemd ] && echo 'journalctl -u garmon' || echo 'journalctl -t garmon')"
+        service_active || die "epiphany-webkit-debug failed to start; see: $( [ $INIT = systemd ] && echo 'journalctl -u epiphany-webkit-debug' || echo 'journalctl -t epiphany-webkit-debug')"
     fi
 fi
 
 host=$(hostname -I 2>/dev/null | awk '{print $1}')
 cat <<EOF
 
-garmon is installed.
+epiphany-webkit-debug is installed.
   Web UI:   http://${host:-<this-host>}:$PORT/
   Config:   $CONF   (add [device:NAME] sections, then reload)
   Data:     $DATA_DIR
 EOF
 if [ $INIT = systemd ]; then cat <<EOF
-  Control:  systemctl {status|stop|start|restart|reload} garmon
-  Logs:     journalctl -u garmon -f
+  Control:  systemctl {status|stop|start|restart|reload} epiphany-webkit-debug
+  Logs:     journalctl -u epiphany-webkit-debug -f
 EOF
 else cat <<EOF
-  Control:  service garmon {status|stop|start|restart|reload|pause}
-  Logs:     journalctl -t garmon -f   (or /var/log/messages)
+  Control:  service epiphany-webkit-debug {status|stop|start|restart|reload|pause}
+  Logs:     journalctl -t epiphany-webkit-debug -f   (or /var/log/messages)
 EOF
 fi
 echo "  Remove:   $SRC_DIR/uninstall.sh  [--purge]"

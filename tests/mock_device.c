@@ -1,10 +1,10 @@
-/* Fake WebKit remote-inspector server for testing garmon without a device.
+/* Fake WebKit remote-inspector server for testing epiphany-webkit-debug without a device.
  *
  *   mock_device [--port 9222] [--no-memory] [--hang-after S] [--drop-after S]
  *               [--crash-every S] [--nav-after S] [--ws-rate HZ]
  *
  * Implements the GLib SocketConnection framing and enough of the Target / Memory /
- * CPUProfiler / Heap / Network / Console / Runtime domains to drive garmon.
+ * CPUProfiler / Heap / Network / Console / Runtime domains to drive epiphany-webkit-debug.
  * SIGUSR1: simulate a web-process crash (empty target list, then a new target 2 s later).
  * Like WebKit >= 2.56, a second concurrent client gets no handshake reply. */
 #include "wire.h"
@@ -15,6 +15,7 @@
 #include <math.h>
 #include <string.h>
 
+static int opt_silent_setups = 0, n_setups = 0;
 static int opt_port = 9222, opt_hang_after = 0, opt_drop_after = 0, opt_crash_every = 0, opt_nav_after = 0;
 static double opt_ws_rate = 20;
 static gboolean opt_no_memory;
@@ -325,7 +326,10 @@ static void on_read(GObject *src, GAsyncResult *res, gpointer data)
             c->setup = TRUE;
             c->t0 = g_get_monotonic_time() / 1e6;
             c->mem_js = 8e6;
-            announce_page(c);
+            if (++n_setups > opt_silent_setups)
+                announce_page(c);
+            else
+                g_print("mock: not announcing the page target (setup %d of %d silent)\n", n_setups, opt_silent_setups);
             if (!c->timer)
                 c->timer = g_timeout_add(500, on_tick, c);
             if (!c->ws_timer && opt_ws_rate > 0)
@@ -388,6 +392,7 @@ int main(int argc, char **argv)
         { "port", 'p', 0, G_OPTION_ARG_INT, &opt_port, "Listen port", "PORT" },
         { "no-memory", 0, 0, G_OPTION_ARG_NONE, &opt_no_memory, "Pretend ENABLE_RESOURCE_USAGE is off", NULL },
         { "hang-after", 0, 0, G_OPTION_ARG_INT, &opt_hang_after, "Stop sending after S seconds (socket stays open)", "S" },
+        { "silent-setups", 0, 0, G_OPTION_ARG_INT, &opt_silent_setups, "Don't send Target.targetCreated for the first N Setups (wedged web process)", "N" },
         { "drop-after", 0, 0, G_OPTION_ARG_INT, &opt_drop_after, "Close the connection S seconds after handshake", "S" },
         { "crash-every", 0, 0, G_OPTION_ARG_INT, &opt_crash_every, "Simulate a web-process crash every S seconds", "S" },
         { "nav-after", 0, 0, G_OPTION_ARG_INT, &opt_nav_after, "Provisional navigation after S seconds", "S" },

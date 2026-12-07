@@ -125,3 +125,8 @@ table.events tr:hover td { background: var(--panel-2); }
   .topbar { padding: 8px 16px; }
   .main { padding: 12px 16px; }
 }
+
+.wheel-hint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none;
+  background: rgba(0, 0, 0, .72); color: #fff; font-size: 12px; padding: 6px 12px; border-radius: 6px;
+  opacity: 0; transition: opacity .2s; white-space: nowrap; z-index: 5; }
+.wheel-hint.show { opacity: 1; }

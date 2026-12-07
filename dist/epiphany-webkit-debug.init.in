@@ -1,13 +1,13 @@
 #!/bin/bash
 #
-# garmon        WebKit remote-inspector monitor daemon
+# epiphany-webkit-debug        WebKit remote-inspector monitor daemon
 #
 # chkconfig:   2345 90 10
 # description: Attaches to WebKit remote inspector servers, records memory/CPU/GC/WebSocket \
 #              activity per session and serves a web UI.
 #
 ### BEGIN INIT INFO
-# Provides:          garmon
+# Provides:          epiphany-webkit-debug
 # Required-Start:    $network $remote_fs $syslog
 # Required-Stop:     $network $remote_fs $syslog
 # Default-Start:     2 3 4 5
@@ -15,17 +15,17 @@
 # Short-Description: WebKit remote-inspector monitor
 ### END INIT INFO
 
-prog=garmon
-exec="@CMAKE_INSTALL_FULL_BINDIR@/garmon"
-config="@CMAKE_INSTALL_FULL_SYSCONFDIR@/garmon/garmon.conf"
-user=garmon
-datadir=/var/lib/garmon
-rundir=/run/garmon
-pidfile=$rundir/garmon.pid
-GARMON_OPTS=""
+prog=epiphany-webkit-debug
+exec="@CMAKE_INSTALL_FULL_BINDIR@/epiphany-webkit-debug"
+config="@CMAKE_INSTALL_FULL_SYSCONFDIR@/epiphany-webkit-debug/epiphany-webkit-debug.conf"
+user=epiphany-webkit-debug
+datadir=/var/lib/epiphany-webkit-debug
+rundir=/run/epiphany-webkit-debug
+pidfile=$rundir/epiphany-webkit-debug.pid
+OPTIONS=""
 
-# Overrides (user, datadir, GARMON_OPTS) may be placed here:
-[ -e /etc/sysconfig/garmon ] && . /etc/sysconfig/garmon
+# Overrides (user, datadir, OPTIONS) may be placed here:
+[ -e /etc/sysconfig/epiphany-webkit-debug ] && . /etc/sysconfig/epiphany-webkit-debug
 
 if [ -e /etc/rc.d/init.d/functions ]; then
     . /etc/rc.d/init.d/functions
@@ -48,7 +48,7 @@ start() {
     is_running && { echo "$prog is already running"; return 0; }
     prepare
     echo -n $"Starting $prog: "
-    args=(--config "$config" --data-dir "$datadir" --daemonize --pidfile "$pidfile" $GARMON_OPTS)
+    args=(--config "$config" --data-dir "$datadir" --daemonize --pidfile "$pidfile" $OPTIONS)
     if [ -n "$HAVE_FUNCTIONS" ]; then
         daemon --user="$user" --pidfile="$pidfile" "$exec" "${args[@]}"
         retval=$?

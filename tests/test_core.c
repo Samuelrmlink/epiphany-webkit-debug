@@ -1,5 +1,5 @@
 /* Unit tests: wire framing, byte-swapped GVariants, device arg parsing, record encoding. */
-#include "garmon.h"
+#include "ewd.h"
 #include "wire.h"
 
 #include <math.h>

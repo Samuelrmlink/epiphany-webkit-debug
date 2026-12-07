@@ -1,18 +1,18 @@
 #!/bin/bash
-# Stop and disable the garmon service, unregister it and remove the installed files.
+# Stop and disable the epiphany-webkit-debug service, unregister it and remove the installed files.
 #
-#   ./uninstall.sh            # remove program + service; keep config, data and the garmon user
-#   ./uninstall.sh --purge    # also delete /etc/garmon, /var/lib/garmon (all recorded sessions!)
-#                             # and the garmon user
+#   ./uninstall.sh            # remove program + service; keep config, data and the epiphany-webkit-debug user
+#   ./uninstall.sh --purge    # also delete /etc/epiphany-webkit-debug, /var/lib/epiphany-webkit-debug (all recorded sessions!)
+#                             # and the epiphany-webkit-debug user
 #   ./uninstall.sh --dry-run  # show what would be done
 set -euo pipefail
 
 SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SYSCONF=/etc
-STATE_FILE=$SYSCONF/garmon/.install-state
-MANIFEST_COPY=$SYSCONF/garmon/.install-manifest
-CONF=$SYSCONF/garmon/garmon.conf
-DATA_DIR=/var/lib/garmon
+STATE_FILE=$SYSCONF/epiphany-webkit-debug/.install-state
+MANIFEST_COPY=$SYSCONF/epiphany-webkit-debug/.install-manifest
+CONF=$SYSCONF/epiphany-webkit-debug/epiphany-webkit-debug.conf
+DATA_DIR=/var/lib/epiphany-webkit-debug
 
 PURGE=0
 YES=0
@@ -23,8 +23,8 @@ usage() {
     cat <<EOF
 Usage: $0 [options]
 
-  --purge        also delete the config ($SYSCONF/garmon), all recorded data ($DATA_DIR)
-                 and the garmon system user
+  --purge        also delete the config ($SYSCONF/epiphany-webkit-debug), all recorded data ($DATA_DIR)
+                 and the epiphany-webkit-debug system user
   -y, --yes      don't ask for confirmation before --purge
   --dry-run      print the commands instead of running them
   -h, --help     this help
@@ -52,7 +52,7 @@ fi
 
 if [ $PURGE = 1 ] && [ $YES = 0 ] && [ $DRY_RUN = 0 ]; then
     sessions=$(find $DATA_DIR/sessions -name '*.ndjson' 2>/dev/null | wc -l)
-    echo "--purge will permanently delete $SYSCONF/garmon, $DATA_DIR ($sessions recorded sessions) and the garmon user."
+    echo "--purge will permanently delete $SYSCONF/epiphany-webkit-debug, $DATA_DIR ($sessions recorded sessions) and the epiphany-webkit-debug user."
     read -r -p "Continue? [y/N] " ans
     case "$ans" in [yY]*) ;; *) echo "aborted"; exit 1 ;; esac
 fi
@@ -68,25 +68,25 @@ fi
 # ---- stop, disable and unregister both kinds of service (whichever exist) --------
 say "Stopping and disabling the service"
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
-    if systemctl list-unit-files garmon.service >/dev/null 2>&1 &&
-       systemctl cat garmon.service >/dev/null 2>&1; then
-        run systemctl disable --now garmon || true
+    if systemctl list-unit-files epiphany-webkit-debug.service >/dev/null 2>&1 &&
+       systemctl cat epiphany-webkit-debug.service >/dev/null 2>&1; then
+        run systemctl disable --now epiphany-webkit-debug || true
     fi
 fi
-if [ -x $SYSCONF/rc.d/init.d/garmon ]; then
+if [ -x $SYSCONF/rc.d/init.d/epiphany-webkit-debug ]; then
     if [ "$INIT" = sysv ] || ! [ -d /run/systemd/system ]; then
-        run $SYSCONF/rc.d/init.d/garmon stop || true
+        run $SYSCONF/rc.d/init.d/epiphany-webkit-debug stop || true
     fi
     if command -v chkconfig >/dev/null; then
-        chkconfig --list garmon >/dev/null 2>&1 && run chkconfig --del garmon || true
+        chkconfig --list epiphany-webkit-debug >/dev/null 2>&1 && run chkconfig --del epiphany-webkit-debug || true
     elif command -v update-rc.d >/dev/null; then
-        run update-rc.d -f garmon remove || true
-        [ -L /etc/init.d/garmon ] && run rm -f /etc/init.d/garmon
+        run update-rc.d -f epiphany-webkit-debug remove || true
+        [ -L /etc/init.d/epiphany-webkit-debug ] && run rm -f /etc/init.d/epiphany-webkit-debug
     fi
 fi
 # a daemon started by hand with --daemonize and the default pidfile
-if [ -f /run/garmon/garmon.pid ] && kill -0 "$(cat /run/garmon/garmon.pid)" 2>/dev/null; then
-    run kill "$(cat /run/garmon/garmon.pid)" || true
+if [ -f /run/epiphany-webkit-debug/epiphany-webkit-debug.pid ] && kill -0 "$(cat /run/epiphany-webkit-debug/epiphany-webkit-debug.pid)" 2>/dev/null; then
+    run kill "$(cat /run/epiphany-webkit-debug/epiphany-webkit-debug.pid)" || true
 fi
 
 # ---- remove installed files ------------------------------------------------------
@@ -99,25 +99,25 @@ if [ -n "$MANIFEST" ]; then
     mapfile -t FILES < "$MANIFEST"
 else
     warn "no install manifest found; removing the default locations under $PREFIX"
-    FILES=("$PREFIX/bin/garmon"
-           "$SYSCONF/systemd/system/garmon.service"
-           "$SYSCONF/rc.d/init.d/garmon"
-           "$SYSCONF/sysusers.d/garmon.conf"
-           "$PREFIX/share/doc/garmon/garmon.conf.example"
-           "$PREFIX/share/doc/garmon/README.md")
+    FILES=("$PREFIX/bin/epiphany-webkit-debug"
+           "$SYSCONF/systemd/system/epiphany-webkit-debug.service"
+           "$SYSCONF/rc.d/init.d/epiphany-webkit-debug"
+           "$SYSCONF/sysusers.d/epiphany-webkit-debug.conf"
+           "$PREFIX/share/doc/epiphany-webkit-debug/epiphany-webkit-debug.conf.example"
+           "$PREFIX/share/doc/epiphany-webkit-debug/README.md")
 fi
 for f in "${FILES[@]}"; do
     [ -n "$f" ] || continue
     [ "$f" = "$CONF" ] && continue          # the config is only removed by --purge
     if [ -e "$f" ] || [ -L "$f" ]; then run rm -f "$f"; echo "    removed $f"; fi
 done
-for d in "$PREFIX/share/doc/garmon"; do
+for d in "$PREFIX/share/doc/epiphany-webkit-debug"; do
     [ -d "$d" ] && run rmdir --ignore-fail-on-non-empty "$d"
 done
 
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
     run systemctl daemon-reload
-    run systemctl reset-failed garmon 2>/dev/null || true
+    run systemctl reset-failed epiphany-webkit-debug 2>/dev/null || true
 fi
 
 # ---- firewall: close only the port install.sh opened ------------------------------
@@ -130,22 +130,22 @@ if [ -n "$FW_PORT" ] && command -v firewall-cmd >/dev/null && firewall-cmd --sta
 fi
 
 run rm -f "$STATE_FILE" "$MANIFEST_COPY"
-run rm -rf /run/garmon
+run rm -rf /run/epiphany-webkit-debug
 
 # ---- purge ---------------------------------------------------------------------
 if [ $PURGE = 1 ]; then
     say "Purging config, data and user"
-    run rm -rf "$SYSCONF/garmon" "$DATA_DIR" "$SYSCONF/sysconfig/garmon"
-    if id garmon >/dev/null 2>&1; then run userdel garmon; fi
-    if getent group garmon >/dev/null 2>&1; then run groupdel garmon 2>/dev/null || true; fi
+    run rm -rf "$SYSCONF/epiphany-webkit-debug" "$DATA_DIR" "$SYSCONF/sysconfig/epiphany-webkit-debug"
+    if id epiphany-webkit-debug >/dev/null 2>&1; then run userdel epiphany-webkit-debug; fi
+    if getent group epiphany-webkit-debug >/dev/null 2>&1; then run groupdel epiphany-webkit-debug 2>/dev/null || true; fi
     echo
-    echo "garmon has been removed completely."
+    echo "epiphany-webkit-debug has been removed completely."
 else
-    [ -d "$SYSCONF/garmon" ] && run rmdir --ignore-fail-on-non-empty "$SYSCONF/garmon"
+    [ -d "$SYSCONF/epiphany-webkit-debug" ] && run rmdir --ignore-fail-on-non-empty "$SYSCONF/epiphany-webkit-debug"
     echo
-    echo "garmon has been removed. Kept:"
+    echo "epiphany-webkit-debug has been removed. Kept:"
     [ -e "$CONF" ]     && echo "  config  $CONF"
     [ -d "$DATA_DIR" ] && echo "  data    $DATA_DIR"
-    id garmon >/dev/null 2>&1 && echo "  user    garmon"
+    id epiphany-webkit-debug >/dev/null 2>&1 && echo "  user    epiphany-webkit-debug"
     echo "Run '$0 --purge' to delete those too."
 fi

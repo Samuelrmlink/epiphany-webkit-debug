@@ -1,6 +1,6 @@
 /* Registry of monitored devices: CLI + config-file devices, plus runtime devices added via
  * the API (persisted in <data-dir>/devices.json). */
-#include "garmon.h"
+#include "ewd.h"
 
 #include <string.h>
 
@@ -299,7 +299,7 @@ JsonNode *devmgr_status_json(void)
     json_builder_set_member_name(b, "time");
     json_builder_add_double_value(b, now_wall());
     json_builder_set_member_name(b, "version");
-    json_builder_add_string_value(b, GARMON_VERSION);
+    json_builder_add_string_value(b, EWD_VERSION);
     json_builder_set_member_name(b, "devices");
     json_builder_begin_array(b);
     GList *list = devmgr_devices();

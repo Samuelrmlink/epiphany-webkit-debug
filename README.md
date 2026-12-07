@@ -1,6 +1,6 @@
-# garmon — WebKit remote-inspector monitor
+# epiphany-webkit-debug — WebKit remote-inspector monitor
 
-`garmon` is a small Linux daemon (C, GLib/libsoup) that attaches to the **WebKit remote
+`epiphany-webkit-debug` is a small Linux daemon (C, GLib/libsoup) that attaches to the **WebKit remote
 inspector** of one or more devices — e.g. the WPE/WebKitGTK browser inside a Garmin GPSMAP
 9x22 MFD with debug mode enabled — and records, over long periods:
 
@@ -38,10 +38,10 @@ MIT) is compiled into the binary, so it needs no internet access.
 
 ```sh
 # one device
-./build/garmon --device 192.168.1.50
+./build/epiphany-webkit-debug --device 192.168.1.50
 
 # several devices, named, with a non-default inspector port
-./build/garmon -d helm=192.168.1.50 -d flybridge=192.168.1.51:9333 --http-port 9480
+./build/epiphany-webkit-debug -d helm=192.168.1.50 -d flybridge=192.168.1.51:9333 --http-port 9480
 
 # then open  http://<this-host>:9480/
 ```
@@ -54,10 +54,10 @@ the REST API). Those are persisted in `<data-dir>/devices.json` and restored on 
 | option | default | |
 |---|---|---|
 | `-d, --device [NAME=]HOST[:PORT]` | – | device to monitor (repeatable); port defaults to 9222 |
-| `-c, --config FILE` | `/etc/garmon/garmon.conf` if present | config file (see `dist/garmon.conf`) |
+| `-c, --config FILE` | `/etc/epiphany-webkit-debug/epiphany-webkit-debug.conf` if present | config file (see `dist/epiphany-webkit-debug.conf`) |
 | `-p, --http-port PORT` | 9480 | web UI / API / WebSocket port |
 | `-b, --bind ADDR` | 0.0.0.0 | listen address (`::` for dual stack) |
-| `-D, --data-dir DIR` | `$STATE_DIRECTORY`, `/var/lib/garmon` as root, else `./data` | where sessions are written |
+| `-D, --data-dir DIR` | `$STATE_DIRECTORY`, `/var/lib/epiphany-webkit-debug` as root, else `./data` | where sessions are written |
 | `-m, --target-match STR` | all | only attach to WebPage targets whose name/URL contains STR |
 | `--no-network` | network on | disable the Network domain (no WebSocket/HTTP data) |
 | `--ws-frames` | off | one record per WebSocket frame instead of 1 s aggregates |
@@ -68,6 +68,7 @@ the REST API). Those are persisted in `<data-dir>/devices.json` and restored on 
 | `--max-backoff S` | 30 | reconnect backoff ceiling (1, 2, 4 … S seconds) |
 | `--connect-timeout S` | 10 | TCP connect + handshake timeout |
 | `--retention-days N` | 0 (keep) | delete finished sessions older than N days |
+| `--cache-mb MB` | 256 | memory budget for sessions loaded to draw charts (least recently viewed are dropped) |
 | `--start-paused` | off | start with all devices paused |
 | `--auth-token T` | none | require `?token=T` (sets a cookie) or `Authorization: Bearer T` |
 | `--daemonize`, `--pidfile F` | off | classic double-fork daemon (logs to syslog) |
@@ -80,10 +81,10 @@ sections of the config file (added devices start, removed ones stop, changed one
 ## Install as a service
 
 ```sh
-./install.sh              # build, install to /usr/local, create the garmon user, register the
+./install.sh              # build, install to /usr/local, create the epiphany-webkit-debug user, register the
                           # service, enable it at boot, start it and open the port in firewalld
 ./uninstall.sh            # stop + disable + unregister the service and remove the program;
-                          # keeps /etc/garmon/garmon.conf, /var/lib/garmon and the garmon user
+                          # keeps /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf, /var/lib/epiphany-webkit-debug and the epiphany-webkit-debug user
 ./uninstall.sh --purge    # ...and delete the config, all recorded sessions and the user
 ```
 
@@ -97,38 +98,38 @@ that `install.sh` opened.
 Manual equivalent:
 
 ```sh
-sudo cmake --install build      # /usr/local/bin/garmon, /etc/garmon/garmon.conf (kept if it exists),
-                                # /etc/systemd/system/garmon.service, /etc/rc.d/init.d/garmon,
-                                # /etc/sysusers.d/garmon.conf
-sudo systemd-sysusers           # creates the 'garmon' system user
-sudoedit /etc/garmon/garmon.conf   # add [device:NAME] sections
+sudo cmake --install build      # /usr/local/bin/epiphany-webkit-debug, /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf (kept if it exists),
+                                # /etc/systemd/system/epiphany-webkit-debug.service, /etc/rc.d/init.d/epiphany-webkit-debug,
+                                # /etc/sysusers.d/epiphany-webkit-debug.conf
+sudo systemd-sysusers           # creates the 'epiphany-webkit-debug' system user
+sudoedit /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf   # add [device:NAME] sections
 sudo systemctl daemon-reload
-sudo systemctl enable --now garmon
+sudo systemctl enable --now epiphany-webkit-debug
 sudo firewall-cmd --permanent --add-port=9480/tcp && sudo firewall-cmd --reload
-journalctl -u garmon -f
+journalctl -u epiphany-webkit-debug -f
 ```
 
-`systemctl reload garmon` sends SIGHUP. Data goes to `/var/lib/garmon`.
+`systemctl reload epiphany-webkit-debug` sends SIGHUP. Data goes to `/var/lib/epiphany-webkit-debug`.
 
-**SysV init** (for systems without systemd): `/etc/rc.d/init.d/garmon {start|stop|restart|reload|status|pause}`.
-It runs `garmon --daemonize` as user `garmon` (pidfile `/run/garmon/garmon.pid`, data
-`/var/lib/garmon`). Extra options go in `GARMON_OPTS` in `/etc/sysconfig/garmon`. Enable it with
-`chkconfig --add garmon`.
+**SysV init** (for systems without systemd): `/etc/rc.d/init.d/epiphany-webkit-debug {start|stop|restart|reload|status|pause}`.
+It runs `epiphany-webkit-debug --daemonize` as user `epiphany-webkit-debug` (pidfile `/run/epiphany-webkit-debug/epiphany-webkit-debug.pid`, data
+`/var/lib/epiphany-webkit-debug`). Extra options go in `OPTIONS` in `/etc/sysconfig/epiphany-webkit-debug`. Enable it with
+`chkconfig --add epiphany-webkit-debug`.
 
 ## Using it alongside Epiphany
 
-The device's inspector server accepts **one client at a time**. While garmon is attached,
+The device's inspector server accepts **one client at a time**. While epiphany-webkit-debug is attached,
 Epiphany can't attach. On older WebKit a second client silently takes over from the first; on
 recent WebKit it is refused. To use Epiphany:
 
 1. press **Pause** on the device in the UI (or `POST /api/devices/NAME/pause`, or `kill -USR1`).
-   garmon ends the session and closes its connection;
+   epiphany-webkit-debug ends the session and closes its connection;
 2. use Epiphany with `inspector://IP:9222`, then close the inspector window;
 3. press **Resume**. A new session starts.
 
-If garmon finds another client already attached, its handshake goes unanswered. The device
+If epiphany-webkit-debug finds another client already attached, its handshake goes unanswered. The device
 then shows *"no handshake reply: another inspector client (e.g. Epiphany) is probably
-attached"*, and garmon keeps retrying with backoff.
+attached"*, and epiphany-webkit-debug keeps retrying with backoff.
 
 ## Web UI
 
@@ -137,7 +138,7 @@ attached"*, and garmon keeps retrying with backoff.
   Click a page to open its live session.
 * **Sessions**: every session, newest first, with duration, end reason and peak memory.
   Possible end reasons are `disconnect`, `target-closed` (web process exited or crashed),
-  `stall`, `paused`, `shutdown`, `removed`, `reconfigured`, and `unclean` (garmon itself was
+  `stall`, `paused`, `shutdown`, `removed`, `reconfigured`, and `unclean` (epiphany-webkit-debug itself was
   killed).
 * **Charts**: memory (stacked by category), CPU (total and busiest threads), main-thread
   latency, WebSocket rates, and JS busy time. Cursors and zoom are synchronized across all
@@ -166,7 +167,7 @@ attached"*, and garmon keeps retrying with backoff.
 ```
 
 Each line is one JSON object, with `k` = kind and `t` = UNIX time (seconds, ms precision) at
-which garmon received the data:
+which epiphany-webkit-debug received the data:
 
 ```json
 {"k":"session","t":…,"v":1,"id":"helm_20261207T153547Z_1-1","device":"helm","addr":"192.168.1.50:9222","name":"…","url":"…","caps":[…]}
@@ -182,7 +183,7 @@ which garmon received the data:
 {"k":"end","t":…,"reason":"disconnect","peak_mem":76767412}
 ```
 
-Files are append-only and flushed every second (fsync every 10 s), so a crash loses at most a
+Files are append-only and flushed every 250 ms (fsync every 10 s), so a crash loses at most a
 few seconds. A file without an `end` line is listed as `unclean`.
 
 Sizes are in bytes. CPU `usage` is a percentage of one core, so it can exceed 100 on
@@ -212,17 +213,17 @@ as a small binary protocol over TCP (`WTF::SocketConnection`). Each message is:
 uint32 bodySize (big-endian) | uint8 flags (bit0 = little-endian GVariant) | name\0 | GVariant params
 ```
 
-1. Client → `SetupInspectorClient (ay)` with a backend-commands hash. garmon sends a
+1. Client → `SetupInspectorClient (ay)` with a backend-commands hash. epiphany-webkit-debug sends a
    deliberately wrong hash, so that the server replies `DidSetupInspectorClient (ay)` with its
    full `InspectorBackendCommands.js`. That file lists the protocol domains the device was built
-   with, and garmon uses it to detect, for example, whether `Memory`/`CPUProfiler` exist (they
+   with, and epiphany-webkit-debug uses it to detect, for example, whether `Memory`/`CPUProfiler` exist (they
    need `ENABLE_RESOURCE_USAGE`).
 2. Server → `SetTargetList (ta(tsssb))` for each web process: (targetID, type, name, url,
-   hasLocalDebugger). An empty list means that process went away. garmon attaches to every
+   hasLocalDebugger). An empty list means that process went away. epiphany-webkit-debug attaches to every
    `WebPage` target with `Setup (tt)`.
 3. Messages are exchanged with `SendMessageToBackend` / `SendMessageToFrontend (tts)`, each
    carrying an inspector-protocol JSON string. For WebPage targets, the page's agents live
-   behind the **Target** domain. garmon waits for `Target.targetCreated` (type `page`), wraps
+   behind the **Target** domain. epiphany-webkit-debug waits for `Target.targetCreated` (type `page`), wraps
    its commands in `Target.sendMessageToTarget` and unwraps
    `Target.dispatchMessageFromTarget`. `Target.didCommitProvisionalTarget` (a navigation into
    a new web process) re-enables tracking on the new page target.
@@ -237,7 +238,7 @@ device that disappeared from the network.
 
 ### Caveats
 
-* Timestamps are when garmon **received** the data. WebKit's own event timestamps are relative
+* Timestamps are when epiphany-webkit-debug **received** the data. WebKit's own event timestamps are relative
   to the inspected page's stopwatch, so they aren't used.
 * With the Network domain enabled, WebKit keeps copies of resource bodies for the inspector,
   which uses some memory on the device. Use `--no-network` to measure without it (WebSocket
@@ -252,10 +253,10 @@ device that disappeared from the network.
 
 ```sh
 ./build/mock_device --port 9222 --crash-every 60 --nav-after 20 &
-./build/garmon -d mock=127.0.0.1:9222 -D /tmp/garmon-data
+./build/epiphany-webkit-debug -d mock=127.0.0.1:9222 -D /tmp/epiphany-webkit-debug-data
 # kill -USR1 <mock pid>  simulates a web-process crash; --hang-after/--drop-after/--no-memory test other paths
 ```
 
 To test against a real WebKit, run any WebKitGTK/WPE browser with
 `WEBKIT_INSPECTOR_SERVER=127.0.0.1:9222` and developer extras enabled (e.g. WebKit's
-`MiniBrowser --enable-developer-extras=true URL`), then point garmon at `127.0.0.1:9222`.
+`MiniBrowser --enable-developer-extras=true URL`), then point epiphany-webkit-debug at `127.0.0.1:9222`.

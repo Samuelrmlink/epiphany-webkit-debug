@@ -1,6 +1,6 @@
 /* One monitored device: TCP connection to a WebKit remote inspector server, handshake,
  * target list handling, reconnect with exponential backoff, pause/resume. */
-#include "garmon.h"
+#include "ewd.h"
 #include "wire.h"
 
 #include <errno.h>
@@ -11,7 +11,7 @@
 
 /* Any non-matching hash makes the server send back its full InspectorBackendCommands.js,
  * which we use to detect available domains. */
-#define CLIENT_BACKEND_HASH "garmon-capability-probe"
+#define CLIENT_BACKEND_HASH "ewd-capability-probe"
 
 typedef struct Conn {
     gint ref;
@@ -283,7 +283,7 @@ static void handle_message(Device *d, const char *name, GVariant *params)
         g_autofree char *cs = json_node_to_compact(caps);
         g_message("[%s] connected to %s:%u (backend commands %zu bytes, caps %s)", d->spec.name, d->spec.host,
                   d->spec.port, strlen(d->caps_js), cs);
-        d->backoff_s = 1;
+        /* backoff is reset by device_mark_healthy() once a target is actually being tracked */
         set_error(d, NULL);
         set_state(d, DEV_CONNECTED);
     } else if (!strcmp(name, "SetTargetList") && params) {
@@ -499,6 +499,11 @@ void device_request_reconnect(Device *d, const char *reason)
         d->pending_reconnect_reason = g_strdup(reason);
     if (!d->reconnect_idle_id)
         d->reconnect_idle_id = g_idle_add(on_reconnect_idle, d);
+}
+
+void device_mark_healthy(Device *d)
+{
+    d->backoff_s = 1;
 }
 
 void device_target_detached(Device *d, Target *t)

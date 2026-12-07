@@ -1,5 +1,5 @@
-/* garmon — WebKit remote-inspector monitor daemon. */
-#include "garmon.h"
+/* epiphany-webkit-debug — WebKit remote-inspector monitor daemon. */
+#include "ewd.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -72,7 +72,7 @@ static gboolean write_pidfile(GError **error)
         return FALSE;
     }
     if (flock(pid_fd, LOCK_EX | LOCK_NB) != 0) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS, "pidfile %s is locked: garmon already running?", cfg->pidfile);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS, "pidfile %s is locked: epiphany-webkit-debug already running?", cfg->pidfile);
         close(pid_fd);
         pid_fd = -1;
         return FALSE;
@@ -90,13 +90,13 @@ int main(int argc, char **argv)
 {
     g_autoptr(GError) err = NULL;
     if (!config_parse(&argc, &argv, &err)) {
-        g_printerr("garmon: %s\n", err->message);
-        g_printerr("Try 'garmon --help'.\n");
+        g_printerr("epiphany-webkit-debug: %s\n", err->message);
+        g_printerr("Try 'epiphany-webkit-debug --help'.\n");
         return 2;
     }
     if (cfg->daemonize)
         daemonize();
-    garmon_log_init(cfg->daemonize, cfg->log_level);
+    ewd_log_init(cfg->daemonize, cfg->log_level);
 
     if (g_mkdir_with_parents(cfg->data_dir, 0755) != 0) {
         g_critical("cannot create data dir %s: %s", cfg->data_dir, g_strerror(errno));
@@ -107,7 +107,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    g_message("garmon %s starting (data dir %s%s%s)", GARMON_VERSION, cfg->data_dir,
+    g_message("epiphany-webkit-debug %s starting (data dir %s%s%s)", EWD_VERSION, cfg->data_dir,
               cfg->config_file ? ", config " : "", cfg->config_file ? cfg->config_file : "");
     loop = g_main_loop_new(NULL, FALSE);
     store_init();

@@ -1,5 +1,5 @@
 /* HTTP + WebSocket server: static UI (GResource), REST API, live push over /ws. */
-#include "garmon.h"
+#include "ewd.h"
 
 #include <libsoup/soup.h>
 #include <math.h>
@@ -104,7 +104,7 @@ static gboolean token_ok(SoupServerMessage *msg)
         g_auto(GStrv) parts = g_strsplit(cookie, ";", -1);
         for (char **p = parts; *p; p++) {
             char *c = g_strstrip(*p);
-            if (g_str_has_prefix(c, "garmon_token=") && !strcmp(c + 13, cfg->auth_token))
+            if (g_str_has_prefix(c, "ewd_token=") && !strcmp(c + 13, cfg->auth_token))
                 return TRUE;
         }
     }
@@ -141,7 +141,7 @@ static void static_handler(SoupServer *srv, SoupServerMessage *msg, const char *
         reply_error(msg, 404, "not found");
         return;
     }
-    g_autofree char *rpath = g_strconcat("/garmon/web", path, NULL);
+    g_autofree char *rpath = g_strconcat("/ewd/web", path, NULL);
     GBytes *bytes = g_resources_lookup_data(rpath, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
     if (!bytes) {
         reply_error(msg, 404, "not found");
@@ -149,7 +149,7 @@ static void static_handler(SoupServer *srv, SoupServerMessage *msg, const char *
     }
     SoupMessageHeaders *h = soup_server_message_get_response_headers(msg);
     if (cfg->auth_token && query && g_hash_table_lookup(query, "token")) {
-        g_autofree char *cookie = g_strdup_printf("garmon_token=%s; Path=/; HttpOnly; SameSite=Strict", cfg->auth_token);
+        g_autofree char *cookie = g_strdup_printf("ewd_token=%s; Path=/; HttpOnly; SameSite=Strict", cfg->auth_token);
         soup_message_headers_append(h, "Set-Cookie", cookie);
     }
     soup_message_headers_replace(h, "Cache-Control", "no-cache");
@@ -460,7 +460,7 @@ static void ws_handler(SoupServer *srv, SoupServerMessage *msg, const char *path
 
 gboolean web_start(GError **error)
 {
-    server = soup_server_new("server-header", "garmon/" GARMON_VERSION, NULL);
+    server = soup_server_new("server-header", "epiphany-webkit-debug/" EWD_VERSION, NULL);
     soup_server_add_handler(server, "/api", api_handler, NULL, NULL);
     soup_server_add_websocket_handler(server, "/ws", NULL, NULL, ws_handler, NULL, NULL);
     soup_server_add_handler(server, NULL, static_handler, NULL, NULL);

@@ -1,10 +1,10 @@
-#include "garmon.h"
+#include "ewd.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define DEFAULT_CONFIG "/etc/garmon/garmon.conf"
+#define DEFAULT_CONFIG "/etc/epiphany-webkit-debug/epiphany-webkit-debug.conf"
 #define DEFAULT_INSPECTOR_PORT 9222
 
 static Config config_storage;
@@ -14,7 +14,7 @@ Config *cfg = &config_storage;
 static char *o_config, *o_bind, *o_data_dir, *o_target_match, *o_pidfile, *o_log_level, *o_auth;
 static char **o_devices;
 static int o_http_port = -1, o_max_backoff = -1, o_stall = -1, o_ping = -1, o_retention = -1,
-           o_connect_timeout = -1;
+           o_connect_timeout = -1, o_cache_mb = -1;
 static gboolean o_record_payloads, o_ws_frames, o_network, o_no_network, o_script_profiler,
                 o_start_paused, o_daemonize, o_version;
 
@@ -26,7 +26,7 @@ static GOptionEntry entries[] = {
     { "http-port", 'p', 0, G_OPTION_ARG_INT, &o_http_port, "Web UI port (default 9480)", "PORT" },
     { "bind", 'b', 0, G_OPTION_ARG_STRING, &o_bind, "Web UI bind address (default 0.0.0.0)", "ADDR" },
     { "data-dir", 'D', 0, G_OPTION_ARG_FILENAME, &o_data_dir,
-      "Data directory (default $STATE_DIRECTORY, /var/lib/garmon as root, else ./data)", "DIR" },
+      "Data directory (default $STATE_DIRECTORY, /var/lib/epiphany-webkit-debug as root, else ./data)", "DIR" },
     { "target-match", 'm', 0, G_OPTION_ARG_STRING, &o_target_match,
       "Only attach to WebPage targets whose name or URL contains STR (default: all)", "STR" },
     { "record-payloads", 0, 0, G_OPTION_ARG_NONE, &o_record_payloads,
@@ -45,6 +45,7 @@ static GOptionEntry entries[] = {
     { "ping-interval", 0, 0, G_OPTION_ARG_INT, &o_ping,
       "Main-thread latency ping interval, s; 0 disables (default 2)", "S" },
     { "retention-days", 0, 0, G_OPTION_ARG_INT, &o_retention, "Delete sessions older than N days (default 0 = never)", "N" },
+    { "cache-mb", 0, 0, G_OPTION_ARG_INT, &o_cache_mb, "Memory budget for sessions loaded for the UI (default 256)", "MB" },
     { "start-paused", 0, 0, G_OPTION_ARG_NONE, &o_start_paused, "Start with all devices paused", NULL },
     { "daemonize", 0, 0, G_OPTION_ARG_NONE, &o_daemonize, "Fork into the background (for init.d); logs go to syslog", NULL },
     { "pidfile", 0, 0, G_OPTION_ARG_FILENAME, &o_pidfile, "Write PID to FILE", "FILE" },
@@ -56,8 +57,8 @@ static GOptionEntry entries[] = {
 
 static char *kf_str(GKeyFile *kf, const char *key, const char *def)
 {
-    if (kf && g_key_file_has_key(kf, "garmon", key, NULL)) {
-        char *v = g_key_file_get_string(kf, "garmon", key, NULL);
+    if (kf && g_key_file_has_key(kf, "epiphany-webkit-debug", key, NULL)) {
+        char *v = g_key_file_get_string(kf, "epiphany-webkit-debug", key, NULL);
         if (v) {
             g_strstrip(v);
             return v;
@@ -68,12 +69,12 @@ static char *kf_str(GKeyFile *kf, const char *key, const char *def)
 
 static int kf_int(GKeyFile *kf, const char *key, int def)
 {
-    if (kf && g_key_file_has_key(kf, "garmon", key, NULL)) {
+    if (kf && g_key_file_has_key(kf, "epiphany-webkit-debug", key, NULL)) {
         GError *e = NULL;
-        int v = g_key_file_get_integer(kf, "garmon", key, &e);
+        int v = g_key_file_get_integer(kf, "epiphany-webkit-debug", key, &e);
         if (!e)
             return v;
-        g_warning("config: [garmon] %s: %s", key, e->message);
+        g_warning("config: [epiphany-webkit-debug] %s: %s", key, e->message);
         g_error_free(e);
     }
     return def;
@@ -81,12 +82,12 @@ static int kf_int(GKeyFile *kf, const char *key, int def)
 
 static gboolean kf_bool(GKeyFile *kf, const char *key, gboolean def)
 {
-    if (kf && g_key_file_has_key(kf, "garmon", key, NULL)) {
+    if (kf && g_key_file_has_key(kf, "epiphany-webkit-debug", key, NULL)) {
         GError *e = NULL;
-        gboolean v = g_key_file_get_boolean(kf, "garmon", key, &e);
+        gboolean v = g_key_file_get_boolean(kf, "epiphany-webkit-debug", key, &e);
         if (!e)
             return v;
-        g_warning("config: [garmon] %s: %s", key, e->message);
+        g_warning("config: [epiphany-webkit-debug] %s: %s", key, e->message);
         g_error_free(e);
     }
     return def;
@@ -115,7 +116,7 @@ gboolean config_parse(int *argc, char ***argv, GError **error)
     if (!g_option_context_parse(ctx, argc, argv, error))
         return FALSE;
     if (o_version) {
-        g_print("garmon %s\n", GARMON_VERSION);
+        g_print("epiphany-webkit-debug %s\n", EWD_VERSION);
         exit(0);
     }
 
@@ -140,7 +141,7 @@ gboolean config_parse(int *argc, char ***argv, GError **error)
         g_auto(GStrv) parts = g_strsplit(state_dir, ":", 2);
         def_data = g_strdup(parts[0]);
     } else if (geteuid() == 0) {
-        def_data = g_strdup("/var/lib/garmon");
+        def_data = g_strdup("/var/lib/epiphany-webkit-debug");
     } else {
         def_data = g_canonicalize_filename("data", NULL);
     }
@@ -160,6 +161,9 @@ gboolean config_parse(int *argc, char ***argv, GError **error)
     cfg->stall_timeout = o_stall >= 0 ? o_stall : kf_int(kf, "stall-timeout", 10);
     cfg->ping_interval = o_ping >= 0 ? o_ping : kf_int(kf, "ping-interval", 2);
     cfg->retention_days = o_retention >= 0 ? o_retention : kf_int(kf, "retention-days", 0);
+    cfg->cache_mb = o_cache_mb >= 0 ? o_cache_mb : kf_int(kf, "cache-mb", 256);
+    if (cfg->cache_mb < 16)
+        cfg->cache_mb = 16;
     cfg->daemonize = o_daemonize;
     cfg->pidfile = o_pidfile ? g_strdup(o_pidfile) : kf_str(kf, "pidfile", NULL);
     cfg->log_level = o_log_level ? g_strdup(o_log_level) : kf_str(kf, "log-level", "message");

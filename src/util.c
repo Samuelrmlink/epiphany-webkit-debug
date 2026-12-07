@@ -1,4 +1,4 @@
-#include "garmon.h"
+#include "ewd.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -200,7 +200,7 @@ char *rec_end(Rec *r)
 static GLogLevelFlags max_level = G_LOG_LEVEL_MESSAGE;
 static gboolean log_syslog;
 
-void garmon_log_set_level(const char *level)
+void ewd_log_set_level(const char *level)
 {
     if (!level || !*level)
         return;
@@ -258,11 +258,11 @@ static GLogWriterOutput log_writer(GLogLevelFlags level, const GLogField *fields
     return G_LOG_WRITER_HANDLED;
 }
 
-void garmon_log_init(gboolean use_syslog, const char *level)
+void ewd_log_init(gboolean use_syslog, const char *level)
 {
     log_syslog = use_syslog;
     if (use_syslog)
-        openlog("garmon", LOG_PID, LOG_DAEMON);
-    garmon_log_set_level(level);
+        openlog("epiphany-webkit-debug", LOG_PID, LOG_DAEMON);
+    ewd_log_set_level(level);
     g_log_set_writer_func(log_writer, NULL, NULL);
 }

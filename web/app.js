@@ -1,4 +1,4 @@
-/* garmon web UI: device status, session browser, zoomable charts (uPlot), live updates over /ws. */
+/* epiphany-webkit-debug web UI: device status, session browser, zoomable charts (uPlot), live updates over /ws. */
 'use strict';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -77,7 +77,7 @@ async function api(path, opts = {}) {
 }
 
 function wsSend(obj) {
-  if (!ws || ws.readyState !== 1) { toast('Not connected to garmon'); return; }
+  if (!ws || ws.readyState !== 1) { toast('Not connected to epiphany-webkit-debug'); return; }
   obj.req = ++reqSeq;
   ws.send(JSON.stringify(obj));
 }
@@ -324,10 +324,18 @@ function setView(from, to) {
     state.span = 0;
   } else {
     const full = state.data ? state.data.full : null;
-    if (full) {  // don't zoom out beyond the data
+    if (full) {
       const w = to - from, fw = full[1] - full[0];
-      if (w >= fw) { from = full[0]; to = full[1]; }
-      else {
+      if (w >= fw) {
+        // Window wider than the data (e.g. a 15m span with 3m recorded): keep that width rather
+        // than stretching the data, but never zoom out past the widest of the data, the
+        // current window / selected span, and keep all the data inside it.
+        const x = charts[0] && charts[0].scales.x;
+        const cap = Math.max(fw, state.span || 0, x && x.max > x.min ? x.max - x.min : fw);
+        if (w > cap) { const mid = (from + to) / 2; from = mid - cap / 2; to = mid + cap / 2; }
+        if (from > full[0]) { to -= from - full[0]; from = full[0]; }
+        if (to < full[1]) { from += full[1] - to; to = full[1]; }
+      } else {  // don't pan beyond the data
         if (from < full[0]) { to += full[0] - from; from = full[0]; }
         if (to > full[1]) { from -= to - full[1]; to = full[1]; }
       }
@@ -388,18 +396,48 @@ function markersPlugin() {
   };
 }
 
+// Wheel over a chart: plain = scroll the page (left alone), Ctrl/Cmd = zoom around the
+// cursor (trackpad pinch arrives as Ctrl+wheel too), Shift = pan in time.
+const WHEEL_PX = { 0: 1, 1: 16, 2: 400 };  // deltaMode: pixels, lines, pages
+let wheelHintTimer = 0;
+function showWheelHint(u) {
+  let h = u.root.querySelector('.wheel-hint');
+  if (!h) {
+    h = el('div', { class: 'wheel-hint' }, 'Ctrl + scroll to zoom · Shift + scroll to pan');
+    u.over.append(h);
+  }
+  for (const c of document.querySelectorAll('.wheel-hint.show')) if (c !== h) c.classList.remove('show');
+  h.classList.add('show');
+  clearTimeout(wheelHintTimer);
+  wheelHintTimer = setTimeout(() => h.classList.remove('show'), 1200);
+}
+
 function wheelZoomPlugin() {
   return {
     hooks: {
       ready: (u) => {
         u.over.addEventListener('wheel', (e) => {
           if (!state.data) return;
+          const zoom = e.ctrlKey || e.metaKey, pan = e.shiftKey && !zoom;
+          if (!zoom && !pan) {  // let the page scroll
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) showWheelHint(u);
+            return;
+          }
           e.preventDefault();
-          const rect = u.over.getBoundingClientRect();
-          const xv = u.posToVal(e.clientX - rect.left, 'x');
+          const k = WHEEL_PX[e.deltaMode] || 1;
           const { min, max } = u.scales.x;
-          const f = e.deltaY < 0 ? 0.75 : 1 / 0.75;
-          setView(xv - (xv - min) * f, xv + (max - xv) * f);
+          if (zoom) {
+            const rect = u.over.getBoundingClientRect();
+            const xv = u.posToVal(e.clientX - rect.left, 'x');
+            // proportional to the wheel distance, so trackpads and notched wheels feel alike
+            const f = Math.min(4, Math.max(0.25, Math.exp(e.deltaY * k * 0.0025)));
+            setView(xv - (xv - min) * f, xv + (max - xv) * f);
+          } else {
+            // Shift+wheel arrives as deltaX in some browsers, deltaY in others
+            const d = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * k;
+            const dt = (d / u.over.clientWidth) * (max - min);
+            setView(min + dt, max + dt);
+          }
         }, { passive: false });
         u.over.addEventListener('dblclick', () => setView(null));
       },
@@ -421,7 +459,7 @@ function baseOpts(height, series, axes) {
     axes: [ax(), ...axes.map(ax)],
     scales: { x: { time: true } },
     cursor: {
-      sync: { key: 'garmon', setSeries: false },
+      sync: { key: 'ewd', setSeries: false },
       drag: { x: true, y: false, setScale: false },
       bind: { dblclick: () => null },
     },
@@ -538,7 +576,11 @@ function renderStats() {
   const errs = d.events.filter((e) => e.k === 'console' && e.level === 'error').length;
   const stalls = d.events.filter((e) => e.k === 'stall').length;
   const items = [
-    ['Range', fmtDur(d.range[1] - d.range[0])],
+    ['Range', (() => {
+      const win = d.range[1] - d.range[0];
+      const have = Math.max(0, Math.min(d.range[1], d.full[1]) - Math.max(d.range[0], d.full[0]));
+      return have < win * 0.98 ? `${fmtDur(win)} (${fmtDur(have)} data)` : fmtDur(win);
+    })()],
     ['Memory now', fmtBytes(last(d.mem.total))],
     ['Memory peak', fmtBytes(maxOf(tot))],
     ['JS heap peak', fmtBytes(maxOf(d.mem.js))],

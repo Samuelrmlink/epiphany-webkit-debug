@@ -1,6 +1,6 @@
 /* One attached inspector target (a WebPage): Target-domain multiplexing, enabling
  * monitoring domains, translating protocol events into session records. */
-#include "garmon.h"
+#include "ewd.h"
 
 #include <math.h>
 #include <string.h>
@@ -23,7 +23,8 @@ struct Target {
     guint64 conn_id, tid;
     char *type, *name, *url;
     char *caps_js;
-    Session *session;
+    Session *session;     /* opened when tracking starts */
+    char *sess_addr, *sess_caps;
 
     char *inner;        /* page target id (Target multiplexing) */
     char *provisional;
@@ -136,8 +137,18 @@ static gint64 send_inner(Target *t, const char *method, const char *params_json,
     return id;
 }
 
+static void ensure_session(Target *t)
+{
+    if (t->session)
+        return;
+    t->session = session_open(device_name(t->dev), t->sess_addr, t->conn_id, t->tid, t->name, t->url, t->sess_caps);
+    device_notify_changed(t->dev);
+}
+
 static void start_tracking(Target *t)
 {
+    ensure_session(t);
+    device_mark_healthy(t->dev);
     g_hash_table_remove_all(t->pending);
     g_hash_table_remove_all(t->missing);
     t->ping_id = 0;
@@ -465,6 +476,14 @@ static gboolean on_direct_fallback(gpointer data)
     t->direct_timer = 0;
     if (t->saw_target_domain || t->tracking)
         return G_SOURCE_REMOVE;
+    if (cap(t, "Target.sendMessageToTarget")) {
+        /* The backend multiplexes pages through the Target domain, so talking to it directly
+         * cannot work (every domain reports "not found"). The page target was not announced -
+         * seen when the web process is wedged - so start over on a fresh connection; the
+         * device's backoff spaces out the retries until a page target shows up. */
+        device_request_reconnect(t->dev, "page target was not announced (no Target.targetCreated); reconnecting");
+        return G_SOURCE_REMOVE;
+    }
     t->direct = TRUE;
     note(t, "no Target.targetCreated received; using direct (non-multiplexed) mode");
     start_tracking(t);
@@ -676,8 +695,10 @@ Target *target_new(Device *d, guint64 conn_id, guint64 target_id, const char *ty
             json_escape_append(caps, probe[i]);
         }
     g_string_append_c(caps, ']');
-    t->session = session_open(device_name(d), addr, conn_id, target_id, name, url, caps->str);
-    g_string_free(caps, TRUE);
+    /* The session file is created by start_tracking(), so attaches that never get as far as
+     * tracking (e.g. the page target is not announced and we reconnect) leave no empty sessions. */
+    t->sess_addr = g_strdup(addr);
+    t->sess_caps = g_string_free(caps, FALSE);
 
     /* Modern WebKit announces the page target via Target.targetCreated right after Setup. */
     t->direct_timer = g_timeout_add_seconds(DIRECT_FALLBACK_S, on_direct_fallback, t);
@@ -700,6 +721,8 @@ void target_free(Target *t, const char *end_reason)
     g_free(t->name);
     g_free(t->url);
     g_free(t->caps_js);
+    g_free(t->sess_addr);
+    g_free(t->sess_caps);
     g_free(t->inner);
     g_free(t->provisional);
     Device *d = t->dev;
