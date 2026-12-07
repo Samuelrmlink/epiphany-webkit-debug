@@ -80,6 +80,23 @@ sections of the config file (added devices start, removed ones stop, changed one
 ## Install as a service
 
 ```sh
+./install.sh              # build, install to /usr/local, create the garmon user, register the
+                          # service, enable it at boot, start it and open the port in firewalld
+./uninstall.sh            # stop + disable + unregister the service and remove the program;
+                          # keeps /etc/garmon/garmon.conf, /var/lib/garmon and the garmon user
+./uninstall.sh --purge    # ...and delete the config, all recorded sessions and the user
+```
+
+Run them as your normal user; they build unprivileged and use `sudo` for the rest.
+`install.sh` uses systemd when it is running, otherwise SysV (`chkconfig`). Re-running it upgrades in
+place: the service is stopped, replaced and restarted, and the config and data are kept. Options:
+`--prefix DIR`, `--init systemd|sysv`, `--no-enable`, `--no-start`, `--no-firewall`, `--no-build`;
+both scripts take `--dry-run` to print what they would do. `uninstall.sh` only closes a firewall port
+that `install.sh` opened.
+
+Manual equivalent:
+
+```sh
 sudo cmake --install build      # /usr/local/bin/garmon, /etc/garmon/garmon.conf (kept if it exists),
                                 # /etc/systemd/system/garmon.service, /etc/rc.d/init.d/garmon,
                                 # /etc/sysusers.d/garmon.conf

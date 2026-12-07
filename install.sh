@@ -1,0 +1,242 @@
+#!/bin/bash
+# Build garmon, install it, register it as a system service, enable it and start it.
+#
+#   ./install.sh                 # build, install to /usr/local, enable + start, open firewall port
+#   ./install.sh --no-start      # install and enable, but don't start now
+#   ./install.sh --dry-run       # show what would be done
+#
+# Run as your normal user: it builds unprivileged, then re-runs itself with sudo for the
+# install. Re-running it upgrades in place (the service is stopped, replaced and restarted;
+# /etc/garmon/garmon.conf and recorded data are kept).
+set -euo pipefail
+
+SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BUILD_DIR="$SRC_DIR/build"
+SYSCONF=/etc
+STATE_FILE=$SYSCONF/garmon/.install-state       # read by uninstall.sh
+MANIFEST_COPY=$SYSCONF/garmon/.install-manifest
+CONF=$SYSCONF/garmon/garmon.conf
+DATA_DIR=/var/lib/garmon
+
+PREFIX=/usr/local
+INIT=auto          # auto | systemd | sysv
+DO_BUILD=1
+DO_ENABLE=1
+DO_START=1
+DO_FIREWALL=1
+DRY_RUN=0
+BUILD_ONLY=0
+ORIG_ARGS=("$@")
+
+usage() {
+    cat <<EOF
+Usage: $0 [options]
+
+  --prefix DIR       install prefix (default: /usr/local -> /usr/local/bin/garmon)
+  --init TYPE        service manager: auto (default), systemd or sysv
+  --no-build         don't (re)build; install what is already in ./build
+  --no-enable        register the service but don't enable it at boot
+  --no-start         don't start (or restart) the service now
+  --no-firewall      don't open the web UI port in firewalld
+  --dry-run          print the privileged commands instead of running them
+  -h, --help         this help
+
+Config: $CONF (created from the sample on first install, never overwritten).
+Data:   $DATA_DIR
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix)      PREFIX=${2:?--prefix needs a directory}; shift ;;
+        --prefix=*)    PREFIX=${1#*=} ;;
+        --init)        INIT=${2:?--init needs a value}; shift ;;
+        --init=*)      INIT=${1#*=} ;;
+        --no-build)    DO_BUILD=0 ;;
+        --no-enable)   DO_ENABLE=0 ;;
+        --no-start)    DO_START=0 ;;
+        --no-firewall) DO_FIREWALL=0 ;;
+        --dry-run)     DRY_RUN=1 ;;
+        --build-only)  BUILD_ONLY=1 ;;   # internal: used to build as the sudo user
+        -h|--help)     usage; exit 0 ;;
+        *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+run()  { if [ $DRY_RUN = 1 ]; then printf '    + %s\n' "$*" >&2; else "$@"; fi; }
+
+case "$INIT" in
+    auto)
+        if [ -d /run/systemd/system ]; then INIT=systemd
+        elif [ -d /etc/rc.d/init.d ] || [ -d /etc/init.d ]; then INIT=sysv
+        else die "no systemd or SysV init found; use --init"; fi ;;
+    systemd|sysv) ;;
+    *) die "--init must be auto, systemd or sysv" ;;
+esac
+
+# ---- build (as the invoking user, never as root if we can avoid it) ---------------
+build() {
+    for t in cmake ninja pkg-config gcc; do
+        command -v $t >/dev/null || die "$t not found. Install the build dependencies:
+    sudo dnf install gcc cmake ninja-build pkgconf-pkg-config glib2-devel libsoup3-devel json-glib-devel"
+    done
+    pkg-config --exists glib-2.0 gio-unix-2.0 libsoup-3.0 json-glib-1.0 || die "missing -devel packages:
+    sudo dnf install glib2-devel libsoup3-devel json-glib-devel"
+    say "Building in $BUILD_DIR"
+    cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          -DCMAKE_INSTALL_PREFIX="$PREFIX" >/dev/null
+    ninja -C "$BUILD_DIR"
+}
+
+if [ $BUILD_ONLY = 1 ]; then build; exit 0; fi
+
+if [ "$EUID" -ne 0 ] && [ $DRY_RUN = 0 ]; then
+    [ $DO_BUILD = 1 ] && build
+    say "Installing (sudo)"
+    # Re-run privileged; the build is done, so skip it there.
+    exec sudo "$0" "${ORIG_ARGS[@]}" --no-build
+fi
+
+if [ $DO_BUILD = 1 ]; then
+    if [ "$EUID" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        sudo -u "$SUDO_USER" "$0" --prefix "$PREFIX" --build-only
+    else
+        build
+    fi
+fi
+
+[ -x "$BUILD_DIR/garmon" ] || die "$BUILD_DIR/garmon not found; build first (drop --no-build)"
+# The prefix baked into the unit/init file must match where we install.
+if [ $DRY_RUN = 0 ]; then
+    cmake -S "$SRC_DIR" -B "$BUILD_DIR" -DCMAKE_INSTALL_PREFIX="$PREFIX" >/dev/null
+fi
+
+# ---- install --------------------------------------------------------------------
+service_active() {
+    case "$INIT" in
+        systemd) systemctl is-active --quiet garmon 2>/dev/null ;;
+        sysv)    [ -x $SYSCONF/rc.d/init.d/garmon ] && $SYSCONF/rc.d/init.d/garmon status >/dev/null 2>&1 ;;
+    esac
+}
+
+WAS_RUNNING=0
+if service_active; then
+    WAS_RUNNING=1
+    say "Stopping running garmon for the upgrade"
+    case "$INIT" in
+        systemd) run systemctl stop garmon ;;
+        sysv)    run $SYSCONF/rc.d/init.d/garmon stop ;;
+    esac
+fi
+
+say "Installing files (prefix $PREFIX)"
+run cmake --install "$BUILD_DIR"
+if [ $DRY_RUN = 0 ]; then
+    # keep the manifest where uninstall.sh can find it even if the build dir is deleted
+    install -D -m 0644 "$BUILD_DIR/install_manifest.txt" "$MANIFEST_COPY"
+    [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER": "$BUILD_DIR/install_manifest.txt" 2>/dev/null || true
+fi
+
+say "Creating the garmon system user"
+if id garmon >/dev/null 2>&1; then
+    echo "    user garmon already exists"
+elif command -v systemd-sysusers >/dev/null; then
+    run systemd-sysusers $SYSCONF/sysusers.d/garmon.conf
+else
+    run useradd --system --home-dir $DATA_DIR --no-create-home \
+        --shell /sbin/nologin --comment "garmon WebKit inspector monitor" garmon
+fi
+
+# Data dir (systemd's StateDirectory= would create it too; SysV needs it).
+run install -d -m 0750 -o garmon -g garmon $DATA_DIR
+# Config may hold an auth-token: root-owned, readable by the service group only.
+run chown root:garmon "$CONF"
+run chmod 0640 "$CONF"
+
+# ---- register the service ------------------------------------------------------
+say "Registering the $INIT service"
+case "$INIT" in
+    systemd)
+        run systemctl daemon-reload
+        if [ $DO_ENABLE = 1 ]; then run systemctl enable garmon
+        else run systemctl disable garmon 2>/dev/null || true; fi
+        ;;
+    sysv)
+        if command -v chkconfig >/dev/null; then
+            run chkconfig --add garmon
+            if [ $DO_ENABLE = 1 ]; then run chkconfig garmon on; else run chkconfig garmon off; fi
+        elif command -v update-rc.d >/dev/null; then
+            run ln -sf $SYSCONF/rc.d/init.d/garmon /etc/init.d/garmon
+            if [ $DO_ENABLE = 1 ]; then run update-rc.d garmon defaults; fi
+        else
+            warn "neither chkconfig nor update-rc.d found; enable $SYSCONF/rc.d/init.d/garmon by hand"
+        fi
+        ;;
+esac
+
+# ---- firewall ------------------------------------------------------------------
+PORT=""
+[ -r "$CONF" ] && PORT=$(sed -n '/^\[garmon\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$CONF" | head -n1)
+[ -z "$PORT" ] && [ -r "$SRC_DIR/dist/garmon.conf" ] && PORT=$(sed -n '/^\[garmon\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$SRC_DIR/dist/garmon.conf" | head -n1)
+PORT=${PORT:-9480}
+FW_PORT=""
+if [ $DO_FIREWALL = 1 ] && command -v firewall-cmd >/dev/null &&
+   { [ $DRY_RUN = 1 ] || firewall-cmd --state >/dev/null 2>&1; }; then
+    if [ $DRY_RUN = 0 ] && firewall-cmd --permanent --query-port=$PORT/tcp >/dev/null 2>&1; then
+        echo "    firewall: $PORT/tcp already open"
+    else
+        say "Opening $PORT/tcp in firewalld"
+        run firewall-cmd --permanent --add-port=$PORT/tcp >/dev/null
+        run firewall-cmd --reload >/dev/null
+        FW_PORT=$PORT     # only remember ports we opened, so uninstall doesn't close others
+    fi
+fi
+# keep a previously recorded firewall port across upgrades
+if [ -z "$FW_PORT" ] && [ -r "$STATE_FILE" ]; then
+    FW_PORT=$(sed -n 's/^FW_PORT=//p' "$STATE_FILE")
+fi
+
+if [ $DRY_RUN = 0 ]; then
+    cat >"$STATE_FILE" <<EOF
+# written by install.sh, used by uninstall.sh
+PREFIX=$PREFIX
+INIT=$INIT
+FW_PORT=$FW_PORT
+EOF
+fi
+
+# ---- start ---------------------------------------------------------------------
+if [ $DO_START = 1 ] || [ $WAS_RUNNING = 1 ]; then
+    say "Starting garmon"
+    case "$INIT" in
+        systemd) run systemctl start garmon ;;
+        sysv)    run $SYSCONF/rc.d/init.d/garmon start ;;
+    esac
+    if [ $DRY_RUN = 0 ]; then
+        sleep 1
+        service_active || die "garmon failed to start; see: $( [ $INIT = systemd ] && echo 'journalctl -u garmon' || echo 'journalctl -t garmon')"
+    fi
+fi
+
+host=$(hostname -I 2>/dev/null | awk '{print $1}')
+cat <<EOF
+
+garmon is installed.
+  Web UI:   http://${host:-<this-host>}:$PORT/
+  Config:   $CONF   (add [device:NAME] sections, then reload)
+  Data:     $DATA_DIR
+EOF
+if [ $INIT = systemd ]; then cat <<EOF
+  Control:  systemctl {status|stop|start|restart|reload} garmon
+  Logs:     journalctl -u garmon -f
+EOF
+else cat <<EOF
+  Control:  service garmon {status|stop|start|restart|reload|pause}
+  Logs:     journalctl -t garmon -f   (or /var/log/messages)
+EOF
+fi
+echo "  Remove:   $SRC_DIR/uninstall.sh  [--purge]"
