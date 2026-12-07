@@ -110,9 +110,17 @@ if [ $DO_BUILD = 1 ]; then
 fi
 
 [ -x "$BUILD_DIR/epiphany-webkit-debug" ] || die "$BUILD_DIR/epiphany-webkit-debug not found; build first (drop --no-build)"
-# The prefix baked into the unit/init file must match where we install.
+# The prefix baked into the unit/init file must match where we install. Never run the build
+# tools as root in the user's tree (root-owned build files break the next ordinary build).
+as_build_user() {
+    if [ "$EUID" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        sudo -u "$SUDO_USER" "$@"
+    else
+        "$@"
+    fi
+}
 if [ $DRY_RUN = 0 ]; then
-    cmake -S "$SRC_DIR" -B "$BUILD_DIR" -DCMAKE_INSTALL_PREFIX="$PREFIX" >/dev/null
+    as_build_user cmake -S "$SRC_DIR" -B "$BUILD_DIR" -DCMAKE_INSTALL_PREFIX="$PREFIX" >/dev/null
 fi
 
 # ---- install --------------------------------------------------------------------
@@ -138,7 +146,10 @@ run cmake --install "$BUILD_DIR"
 if [ $DRY_RUN = 0 ]; then
     # keep the manifest where uninstall.sh can find it even if the build dir is deleted
     install -D -m 0644 "$BUILD_DIR/install_manifest.txt" "$MANIFEST_COPY"
-    [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER": "$BUILD_DIR/install_manifest.txt" 2>/dev/null || true
+    # cmake --install (as root) writes into the build tree; give it back to the user
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        chown -R "$SUDO_USER": "$BUILD_DIR" 2>/dev/null || true
+    fi
 fi
 
 say "Creating the epiphany-webkit-debug system user"

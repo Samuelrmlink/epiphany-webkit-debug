@@ -130,3 +130,12 @@ table.events tr:hover td { background: var(--panel-2); }
   background: rgba(0, 0, 0, .72); color: #fff; font-size: 12px; padding: 6px 12px; border-radius: 6px;
   opacity: 0; transition: opacity .2s; white-space: nowrap; z-index: 5; }
 .wheel-hint.show { opacity: 1; }
+
+.rec-line { font-size: 12px; margin-top: 4px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rec-line.on { color: var(--bad); font-weight: 600; }
+.rec-line .rec-policy { color: var(--muted); font-weight: 400; }
+.rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); animation: recpulse 1.6s ease-in-out infinite; }
+@keyframes recpulse { 50% { opacity: .35; } }
+.rec-btn { color: var(--bad); }
+label.check { display: flex; gap: 6px; align-items: center; }
+label.check input { width: auto; }

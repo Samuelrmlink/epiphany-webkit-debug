@@ -223,7 +223,9 @@ static void api_devices(SoupServerMessage *msg, const char *method, char **parts
     if (np == 3 && method == SOUP_METHOD_POST) {
         const char *action = parts[2];
         if (!strcmp(action, "pause")) {
-            device_pause(d);
+            /* optional body {"minutes": N}: resume automatically after N minutes (0 = never) */
+            JsonObject *o = request_object(msg, &body, NULL);
+            device_pause(d, o && json_object_has_member(o, "minutes") ? MAX(0, (int)jobj_num(o, "minutes", 0)) : -1);
             reply_ok(msg);
         } else if (!strcmp(action, "resume")) {
             device_resume(d);
@@ -411,7 +413,7 @@ static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message
         GList *list = devmgr_devices();
         for (GList *l = list; l; l = l->next) {
             if (!g_strcmp0(cmd, "pause-all"))
-                device_pause(l->data);
+                device_pause(l->data, -1);
             else
                 device_resume(l->data);
         }
@@ -424,7 +426,7 @@ static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message
         return;
     }
     if (!g_strcmp0(cmd, "pause")) {
-        device_pause(d);
+        device_pause(d, json_object_has_member(o, "minutes") ? MAX(0, (int)jobj_num(o, "minutes", 0)) : -1);
     } else if (!g_strcmp0(cmd, "resume")) {
         device_resume(d);
     } else if (!g_strcmp0(cmd, "gc") || !g_strcmp0(cmd, "heap-snapshot")) {

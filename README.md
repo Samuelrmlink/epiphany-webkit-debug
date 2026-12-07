@@ -69,7 +69,9 @@ the REST API). Those are persisted in `<data-dir>/devices.json` and restored on 
 | `--connect-timeout S` | 10 | TCP connect + handshake timeout |
 | `--retention-days N` | 0 (keep) | delete finished sessions older than N days |
 | `--cache-mb MB` | 256 | memory budget for sessions loaded to draw charts (least recently viewed are dropped) |
-| `--start-paused` | off | start with all devices paused |
+| `--no-auto-record` | auto-record on | don't record every device on start; each keeps its last Record/Pause state |
+| `--auto-resume MIN` | 0 (never) | after a Pause, resume recording automatically after MIN minutes |
+| `--start-paused` | off | start with all devices paused (one-off) |
 | `--auth-token T` | none | require `?token=T` (sets a cookie) or `Authorization: Bearer T` |
 | `--daemonize`, `--pidfile F` | off | classic double-fork daemon (logs to syslog) |
 | `-l, --log-level` | message | error, warning, message, info, debug |
@@ -125,7 +127,19 @@ recent WebKit it is refused. To use Epiphany:
 1. press **Pause** on the device in the UI (or `POST /api/devices/NAME/pause`, or `kill -USR1`).
    epiphany-webkit-debug ends the session and closes its connection;
 2. use Epiphany with `inspector://IP:9222`, then close the inspector window;
-3. press **Resume**. A new session starts.
+3. press **● Record**. A new session starts.
+
+With `auto-resume=MIN` (globally or per device), a Pause ends by itself after MIN minutes, so
+recording can't be left off by accident. `POST /api/devices/NAME/pause` with `{"minutes": N}`
+pauses for N minutes (0 = until resumed) regardless of that setting.
+
+### Recording without the browser
+
+Recording runs in the daemon and writes to disk whether or not any browser is connected; the web
+UI only views it. By default (`auto-record=true`) every device is recorded whenever the daemon
+runs. With `auto-record=false`, each device keeps the Record/Pause state you last chose, across
+daemon restarts (stored in `<data-dir>/recording.json`). A device added that way starts out
+not recording until you press **● Record**.
 
 If epiphany-webkit-debug finds another client already attached, its handshake goes unanswered. The device
 then shows *"no handshake reply: another inspector client (e.g. Epiphany) is probably
@@ -195,8 +209,8 @@ private resident memory; `jit` and `page` are always 0 there.
 | | |
 |---|---|
 | `GET /api/status` | all devices with state, capabilities, targets and current values |
-| `GET /api/devices` · `POST /api/devices` `{name?,host,port?,target_match?}` | list / add a runtime device |
-| `PATCH /api/devices/NAME` `{host?,port?,target_match?,enabled?}` · `DELETE /api/devices/NAME` | edit / remove a runtime device |
+| `GET /api/devices` · `POST /api/devices` `{name?,host,port?,target_match?,auto_record?,auto_resume?}` | list / add a runtime device |
+| `PATCH /api/devices/NAME` `{host?,port?,target_match?,enabled?,auto_record?,auto_resume?}` · `DELETE /api/devices/NAME` | edit / remove a runtime device |
 | `POST /api/devices/NAME/pause` · `…/resume` | release / re-acquire the inspector |
 | `POST /api/devices/NAME/command` `{cmd:"gc"\|"heap-snapshot", session?}` | run a command on the device |
 | `GET /api/sessions?device=` | session index |

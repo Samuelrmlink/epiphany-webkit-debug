@@ -23,7 +23,9 @@ typedef struct {
     guint16 port;
     char *target_match;   /* NULL/"" = all WebPage targets */
     gboolean enabled;
-    gboolean start_paused;
+    gboolean start_paused;     /* initial state (computed by devmgr from the settings below) */
+    gboolean auto_record;      /* record whenever the daemon runs; else restore the last manual state */
+    int auto_resume_min;       /* resume a paused device after this many minutes (0 = stay paused) */
     DeviceOrigin origin;
 } DeviceSpec;
 
@@ -39,6 +41,8 @@ typedef struct {
     gboolean network;          /* enable Network domain */
     gboolean script_profiler;  /* enable ScriptProfiler domain */
     gboolean start_paused;
+    gboolean auto_record;      /* default for devices */
+    int auto_resume_min;       /* default for devices */
     int max_backoff;           /* s */
     int connect_timeout;       /* s */
     int stall_timeout;         /* s: unanswered liveness ping => "stall" event; 3x => reconnect */
@@ -103,6 +107,7 @@ Device *devmgr_add_runtime(const DeviceSpec *spec, GError **error);
 gboolean devmgr_update_runtime(const char *name, JsonObject *patch, GError **error);
 gboolean devmgr_remove(const char *name, GError **error);
 void devmgr_toggle_pause_all(void);
+void devmgr_recording_changed(Device *d);      /* persist manual record/pause state */
 JsonNode *devmgr_status_json(void);
 
 /* ---- device (device.c) ------------------------------------------------- */
@@ -121,7 +126,8 @@ Device *device_new(const DeviceSpec *spec);
 void device_free(Device *d);                  /* ends sessions with reason "removed" */
 void device_shutdown(Device *d, const char *reason);
 void device_start(Device *d);
-void device_pause(Device *d);
+/* minutes < 0: the device's auto-resume setting; 0: until resumed; > 0: resume after that long */
+void device_pause(Device *d, int minutes);
 void device_resume(Device *d);
 gboolean device_is_paused(Device *d);
 const DeviceSpec *device_spec(Device *d);

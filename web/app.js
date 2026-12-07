@@ -150,10 +150,12 @@ function renderDevices() {
   for (const d of state.devices) {
     const label = d.state === 'connected' ? 'connected · no targets' :
       d.state === 'waiting' ? `retry in ≤${d.next_retry_s}s` : d.state;
+    const pauseTitle = 'Stop recording and release the inspector connection so Epiphany can attach' +
+      (d.auto_resume ? ` (recording resumes automatically after ${d.auto_resume} min)` : '');
     const actions = el('div', { class: 'row' },
       d.paused
-        ? el('button', { class: 'ghost small', onclick: () => wsSend({ cmd: 'resume', device: d.name }) }, 'Resume')
-        : el('button', { class: 'ghost small', title: 'Release the inspector connection so Epiphany can attach', onclick: () => wsSend({ cmd: 'pause', device: d.name }) }, 'Pause'),
+        ? el('button', { class: 'ghost small rec-btn', title: 'Start recording (keeps recording with the browser closed)', onclick: () => wsSend({ cmd: 'resume', device: d.name }) }, '● Record')
+        : el('button', { class: 'ghost small', title: pauseTitle, onclick: () => wsSend({ cmd: 'pause', device: d.name }) }, 'Pause'),
       d.origin === 'runtime' ? el('button', { class: 'ghost small', onclick: () => editDevice(d) }, 'Edit') : null,
       d.origin === 'runtime' ? el('button', { class: 'ghost small', onclick: () => removeDevice(d) }, 'Remove') : null,
       el('button', { class: 'ghost small', onclick: () => { $('#sessFilter').value = d.name; renderSessions(); } }, 'Sessions'));
@@ -163,6 +165,7 @@ function renderDevices() {
         el('span', { class: 'badge ' + (STATE_CLASS[d.state] || 'muted') }, label)),
       el('div', { class: 'dev-addr' }, `${d.host}:${d.port} · ${d.origin}` + (d.target_match ? ` · filter “${d.target_match}”` : '') +
         (d.reconnects ? ` · ${d.reconnects} reconnects` : '')),
+      recLine(d),
       d.last_error && d.state !== 'attached' ? el('div', { class: 'dev-err' }, d.last_error) : null,
       d.caps && !d.caps.includes('memory') ? el('div', { class: 'dev-err' }, 'Memory/CPU tracking not available in this WebKit build') : null,
       ...(d.targets || []).map((t) => el('div', {
@@ -184,6 +187,17 @@ function renderDevices() {
   f.value = known.has(cur) ? cur : '';
 }
 
+function recLine(d) {
+  const policy = (d.auto_record ? 'auto-record' : 'manual') + (d.auto_resume ? ` · auto-resume ${d.auto_resume} min` : '');
+  if (!d.enabled) return el('div', { class: 'rec-line' }, 'disabled');
+  if (!d.paused) return el('div', { class: 'rec-line on', title: 'Recording to disk on the server, whether or not a browser is open' },
+    el('span', { class: 'rec-dot' }), 'Recording', el('span', { class: 'rec-policy' }, ' · ' + policy));
+  const left = d.resume_at ? Math.max(0, d.resume_at - Date.now() / 1000) : 0;
+  return el('div', { class: 'rec-line off' },
+    d.resume_at ? `Paused · resumes in ${left >= 60 ? Math.ceil(left / 60) + ' min' : Math.ceil(left) + ' s'}` : 'Not recording',
+    el('span', { class: 'rec-policy' }, ' · ' + policy));
+}
+
 async function removeDevice(d) {
   if (!confirm(`Stop monitoring ${d.name} (${d.host})? Recorded sessions are kept.`)) return;
   try { await api('/api/devices/' + encodeURIComponent(d.name), { method: 'DELETE' }); }
@@ -195,7 +209,11 @@ async function editDevice(d) {
   if (host === null) return;
   const tm = prompt('Target filter (substring of page name/URL; empty = all WebPage targets)', d.target_match || '');
   if (tm === null) return;
-  try { await api('/api/devices/' + encodeURIComponent(d.name), { method: 'PATCH', body: JSON.stringify({ host, target_match: tm }) }); }
+  const ar = confirm(`Record ${d.name} automatically whenever the daemon runs?\n\nOK = automatic. Cancel = manual: it keeps whatever Record/Pause state you last chose, across restarts.`);
+  const rs = prompt('After pausing, resume recording automatically after how many minutes? (0 = stay paused)', String(d.auto_resume || 0));
+  if (rs === null) return;
+  const body = { host, target_match: tm, auto_record: ar, auto_resume: Math.max(0, Number(rs) || 0) };
+  try { await api('/api/devices/' + encodeURIComponent(d.name), { method: 'PATCH', body: JSON.stringify(body) }); }
   catch (e) { toast(e.message); }
 }
 
@@ -210,6 +228,8 @@ function setupAddForm() {
     if (fd.get('name').trim()) body.name = fd.get('name').trim();
     if (fd.get('port')) body.port = Number(fd.get('port'));
     if (fd.get('target_match').trim()) body.target_match = fd.get('target_match').trim();
+    body.auto_record = fd.get('auto_record') === 'on';
+    if (fd.get('auto_resume')) body.auto_resume = Number(fd.get('auto_resume'));
     try {
       await api('/api/devices', { method: 'POST', body: JSON.stringify(body) });
       form.reset();

@@ -13,7 +13,7 @@
   <div class="top-actions">
     <span id="conn" class="badge bad" title="Connection to the epiphany-webkit-debug daemon">offline</span>
     <button id="pauseAll" class="ghost" title="Release all inspector connections (so Epiphany can attach)">Pause all</button>
-    <button id="resumeAll" class="ghost">Resume all</button>
+    <button id="resumeAll" class="ghost">Record all</button>
   </div>
 </header>
 
@@ -29,6 +29,8 @@
         <label>Host <input name="host" placeholder="192.168.1.50 or host:port" required></label>
         <label>Port <input name="port" type="number" min="1" max="65535" placeholder="9222"></label>
         <label>Target filter <input name="target_match" placeholder="(all WebPage targets)"></label>
+        <label class="check"><input type="checkbox" name="auto_record" checked> Record automatically whenever the daemon runs</label>
+        <label>Auto-resume after pause (min) <input name="auto_resume" type="number" min="0" placeholder="0 = stay paused"></label>
         <div class="row"><button type="submit">Add device</button><button type="button" class="ghost" id="addCancel">Cancel</button></div>
         <div class="form-error" id="addError"></div>
       </form>

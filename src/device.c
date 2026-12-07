@@ -30,6 +30,8 @@ struct Device {
     DeviceState state;
     gboolean paused;
     gboolean shut;
+    guint resume_id;      /* auto-resume timer while paused */
+    double resume_at;
     char *last_error;
     double state_since;
     int backoff_s;
@@ -575,6 +577,7 @@ void device_free(Device *d)
     d->shut = TRUE;
     device_shutdown(d, "removed");
     g_clear_handle_id(&d->tick_id, g_source_remove);
+    g_clear_handle_id(&d->resume_id, g_source_remove);
     g_clear_object(&d->client);
     g_hash_table_unref(d->targets);
     g_free(d->caps_js);
@@ -583,25 +586,51 @@ void device_free(Device *d)
     g_free(d);
 }
 
-void device_pause(Device *d)
+static gboolean on_auto_resume(gpointer data)
 {
-    if (d->paused)
+    Device *d = data;
+    d->resume_id = 0;
+    g_message("[%s] auto-resume: pause time is up", d->spec.name);
+    device_resume(d);
+    return G_SOURCE_REMOVE;
+}
+
+void device_pause(Device *d, int minutes)
+{
+    if (minutes < 0)
+        minutes = d->spec.auto_resume_min;
+    g_clear_handle_id(&d->resume_id, g_source_remove);
+    d->resume_at = 0;
+    if (minutes > 0) {
+        d->resume_at = now_wall() + minutes * 60.0;
+        d->resume_id = g_timeout_add_seconds((guint)minutes * 60, on_auto_resume, d);
+    }
+    if (d->paused) {  /* already paused: only the resume time changed */
+        device_notify_changed(d);
         return;
+    }
     d->paused = TRUE;
-    g_message("[%s] paused: releasing the inspector connection", d->spec.name);
+    if (minutes > 0)
+        g_message("[%s] paused for %d min: releasing the inspector connection", d->spec.name, minutes);
+    else
+        g_message("[%s] paused: releasing the inspector connection", d->spec.name);
     device_shutdown(d, "paused");
     set_error(d, NULL);
     set_state(d, d->spec.enabled ? DEV_PAUSED : DEV_DISABLED);
+    devmgr_recording_changed(d);
 }
 
 void device_resume(Device *d)
 {
+    g_clear_handle_id(&d->resume_id, g_source_remove);
+    d->resume_at = 0;
     if (!d->paused)
         return;
     d->paused = FALSE;
     d->backoff_s = 1;
-    g_message("[%s] resumed", d->spec.name);
+    g_message("[%s] recording resumed", d->spec.name);
     device_start(d);
+    devmgr_recording_changed(d);
 }
 
 gboolean device_is_paused(Device *d)
@@ -621,6 +650,12 @@ const char *device_name(Device *d)
 
 void device_set_spec(Device *d, const DeviceSpec *spec)
 {
+    /* recording policy changes need no reconnect */
+    if (d->spec.auto_record != spec->auto_record || d->spec.auto_resume_min != spec->auto_resume_min) {
+        d->spec.auto_record = spec->auto_record;
+        d->spec.auto_resume_min = spec->auto_resume_min;
+        device_notify_changed(d);
+    }
     gboolean changed = g_strcmp0(d->spec.host, spec->host) || d->spec.port != spec->port ||
                        g_strcmp0(d->spec.target_match ? d->spec.target_match : "",
                                  spec->target_match ? spec->target_match : "") ||
@@ -680,6 +715,17 @@ JsonNode *device_status_json(Device *d)
     json_builder_add_boolean_value(b, d->spec.enabled);
     json_builder_set_member_name(b, "paused");
     json_builder_add_boolean_value(b, d->paused);
+    json_builder_set_member_name(b, "recording");
+    json_builder_add_boolean_value(b, d->spec.enabled && !d->paused);
+    json_builder_set_member_name(b, "resume_at");
+    if (d->paused && d->resume_at > 0)
+        json_builder_add_double_value(b, d->resume_at);
+    else
+        json_builder_add_null_value(b);
+    json_builder_set_member_name(b, "auto_record");
+    json_builder_add_boolean_value(b, d->spec.auto_record);
+    json_builder_set_member_name(b, "auto_resume");
+    json_builder_add_int_value(b, d->spec.auto_resume_min);
     json_builder_set_member_name(b, "state");
     json_builder_add_string_value(b, device_state_str(d->state));
     json_builder_set_member_name(b, "since");

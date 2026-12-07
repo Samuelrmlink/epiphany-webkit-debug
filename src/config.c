@@ -16,7 +16,8 @@ static char **o_devices;
 static int o_http_port = -1, o_max_backoff = -1, o_stall = -1, o_ping = -1, o_retention = -1,
            o_connect_timeout = -1, o_cache_mb = -1;
 static gboolean o_record_payloads, o_ws_frames, o_network, o_no_network, o_script_profiler,
-                o_start_paused, o_daemonize, o_version;
+                o_start_paused, o_daemonize, o_version, o_no_auto_record;
+static int o_auto_resume = -1;
 
 static GOptionEntry entries[] = {
     { "device", 'd', 0, G_OPTION_ARG_STRING_ARRAY, &o_devices,
@@ -47,6 +48,8 @@ static GOptionEntry entries[] = {
     { "retention-days", 0, 0, G_OPTION_ARG_INT, &o_retention, "Delete sessions older than N days (default 0 = never)", "N" },
     { "cache-mb", 0, 0, G_OPTION_ARG_INT, &o_cache_mb, "Memory budget for sessions loaded for the UI (default 256)", "MB" },
     { "start-paused", 0, 0, G_OPTION_ARG_NONE, &o_start_paused, "Start with all devices paused", NULL },
+    { "no-auto-record", 0, 0, G_OPTION_ARG_NONE, &o_no_auto_record, "Don't record devices automatically; restore each one's last Record/Pause state instead", NULL },
+    { "auto-resume", 0, 0, G_OPTION_ARG_INT, &o_auto_resume, "Resume recording a paused device after MIN minutes (default 0 = never)", "MIN" },
     { "daemonize", 0, 0, G_OPTION_ARG_NONE, &o_daemonize, "Fork into the background (for init.d); logs go to syslog", NULL },
     { "pidfile", 0, 0, G_OPTION_ARG_FILENAME, &o_pidfile, "Write PID to FILE", "FILE" },
     { "log-level", 'l', 0, G_OPTION_ARG_STRING, &o_log_level, "error|warning|message|info|debug (default message)", "LVL" },
@@ -156,6 +159,8 @@ gboolean config_parse(int *argc, char ***argv, GError **error)
     cfg->network = o_no_network ? FALSE : (o_network ? TRUE : kf_bool(kf, "network", TRUE));
     cfg->script_profiler = o_script_profiler || kf_bool(kf, "script-profiler", FALSE);
     cfg->start_paused = o_start_paused || kf_bool(kf, "start-paused", FALSE);
+    cfg->auto_record = o_no_auto_record ? FALSE : kf_bool(kf, "auto-record", TRUE);
+    cfg->auto_resume_min = MAX(0, o_auto_resume >= 0 ? o_auto_resume : kf_int(kf, "auto-resume", 0));
     cfg->max_backoff = o_max_backoff >= 0 ? o_max_backoff : kf_int(kf, "max-backoff", 30);
     cfg->connect_timeout = o_connect_timeout >= 0 ? o_connect_timeout : kf_int(kf, "connect-timeout", 10);
     cfg->stall_timeout = o_stall >= 0 ? o_stall : kf_int(kf, "stall-timeout", 10);
@@ -251,6 +256,8 @@ gboolean config_parse_device_arg(const char *arg, DeviceSpec *out, GError **erro
     memset(out, 0, sizeof *out);
     out->enabled = TRUE;
     out->port = DEFAULT_INSPECTOR_PORT;
+    out->auto_record = cfg ? cfg->auto_record : TRUE;
+    out->auto_resume_min = cfg ? cfg->auto_resume_min : 0;
     const char *eq = strchr(arg, '=');
     const char *hp = arg;
     if (eq) {
@@ -339,8 +346,15 @@ GPtrArray *config_load_device_specs(GError **error)
         s.port = (port > 0 && port < 65536) ? port : DEFAULT_INSPECTOR_PORT;
         s.target_match = g_key_file_get_string(kf, *g, "target-match", NULL);
         s.enabled = g_key_file_has_key(kf, *g, "enabled", NULL) ? g_key_file_get_boolean(kf, *g, "enabled", NULL) : TRUE;
-        s.start_paused = cfg->start_paused ||
-            (g_key_file_has_key(kf, *g, "start-paused", NULL) && g_key_file_get_boolean(kf, *g, "start-paused", NULL));
+        s.start_paused = cfg->start_paused;
+        s.auto_record = g_key_file_has_key(kf, *g, "auto-record", NULL) ? g_key_file_get_boolean(kf, *g, "auto-record", NULL)
+                                                                       : cfg->auto_record;
+        /* legacy: start-paused=true on a device == auto-record=false */
+        if (g_key_file_has_key(kf, *g, "start-paused", NULL) && g_key_file_get_boolean(kf, *g, "start-paused", NULL))
+            s.auto_record = FALSE;
+        s.auto_resume_min = g_key_file_has_key(kf, *g, "auto-resume", NULL)
+                                ? MAX(0, g_key_file_get_integer(kf, *g, "auto-resume", NULL))
+                                : cfg->auto_resume_min;
         s.origin = DEV_ORIGIN_CONFIG;
         gboolean dup = FALSE;
         for (guint i = 0; i < out->len; i++)

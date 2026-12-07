@@ -5,6 +5,7 @@
 #include <string.h>
 
 static GHashTable *devices;  /* name -> Device* */
+static GHashTable *rec_state;  /* name -> GINT_TO_POINTER(1 recording / 2 paused), from recording.json */
 
 static char *registry_path(void)
 {
@@ -33,6 +34,10 @@ static void persist(void)
         json_builder_add_string_value(b, s->target_match ? s->target_match : "");
         json_builder_set_member_name(b, "enabled");
         json_builder_add_boolean_value(b, s->enabled);
+        json_builder_set_member_name(b, "auto_record");
+        json_builder_add_boolean_value(b, s->auto_record);
+        json_builder_set_member_name(b, "auto_resume");
+        json_builder_add_int_value(b, s->auto_resume_min);
         json_builder_end_object(b);
     }
     g_list_free(list);
@@ -49,12 +54,75 @@ static void persist(void)
         g_warning("saving %s: %s", path, err->message);
 }
 
-static Device *add_device(const DeviceSpec *spec)
+/* <data-dir>/recording.json remembers each device's Record/Pause state across restarts; it is
+ * used for devices with auto-record off (with auto-record on they always start recording). */
+static char *recording_path(void)
 {
+    return g_build_filename(cfg->data_dir, "recording.json", NULL);
+}
+
+static void load_recording_state(void)
+{
+    rec_state = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_autofree char *path = recording_path();
+    g_autofree char *text = NULL;
+    if (!g_file_get_contents(path, &text, NULL, NULL))
+        return;
+    g_autoptr(JsonNode) root = json_parse_string(text, -1, NULL);
+    JsonObject *devs = root && JSON_NODE_HOLDS_OBJECT(root) ? jobj_obj(json_node_get_object(root), "devices") : NULL;
+    if (!devs)
+        return;
+    g_autoptr(GList) names = json_object_get_members(devs);
+    for (GList *l = names; l; l = l->next) {
+        JsonObject *o = jobj_obj(devs, l->data);
+        if (o)
+            g_hash_table_insert(rec_state, g_strdup(l->data), GINT_TO_POINTER(jobj_bool(o, "recording", FALSE) ? 1 : 2));
+    }
+}
+
+static void save_recording_state(void)
+{
+    GString *s = g_string_new("{\"devices\":{");
+    GList *list = devmgr_devices();
+    gboolean first = TRUE;
+    for (GList *l = list; l; l = l->next) {
+        Device *d = l->data;
+        g_hash_table_replace(rec_state, g_strdup(device_name(d)), GINT_TO_POINTER(device_is_paused(d) ? 2 : 1));
+        if (!first)
+            g_string_append_c(s, ',');
+        first = FALSE;
+        json_escape_append(s, device_name(d));
+        g_string_append_printf(s, ":{\"recording\":%s,\"changed\":", device_is_paused(d) ? "false" : "true");
+        json_append_double(s, now_wall(), 0);
+        g_string_append_c(s, '}');
+    }
+    g_list_free(list);
+    g_string_append(s, "}}\n");
+    g_autofree char *path = recording_path();
+    g_autoptr(GError) err = NULL;
+    if (!g_file_set_contents(path, s->str, -1, &err))
+        g_warning("saving %s: %s", path, err->message);
+    g_string_free(s, TRUE);
+}
+
+void devmgr_recording_changed(Device *d)
+{
+    if (devices && g_hash_table_lookup(devices, device_name(d)) == d)
+        save_recording_state();
+}
+
+static Device *add_device(const DeviceSpec *spec_in)
+{
+    DeviceSpec sp = *spec_in;
+    const DeviceSpec *spec = &sp;
+    if (!sp.auto_record) {
+        int st = rec_state ? GPOINTER_TO_INT(g_hash_table_lookup(rec_state, sp.name)) : 0;
+        sp.start_paused = sp.start_paused || st != 1;  /* manual: record only if it was recording */
+    }
     Device *d = device_new(spec);
     g_hash_table_insert(devices, g_strdup(spec->name), d);
-    g_message("[%s] monitoring %s:%u (%s)%s", spec->name, spec->host, spec->port, device_origin_str(spec->origin),
-              spec->enabled ? "" : " [disabled]");
+    g_message("[%s] monitoring %s:%u (%s)%s%s", spec->name, spec->host, spec->port, device_origin_str(spec->origin),
+              spec->enabled ? "" : " [disabled]", spec->start_paused ? " [not recording]" : "");
     device_start(d);
     web_schedule_status();
     return d;
@@ -72,6 +140,7 @@ void devmgr_shutdown(void)
         device_shutdown(l->data, "shutdown");
     g_list_free(list);
     g_clear_pointer(&devices, g_hash_table_unref);
+    g_clear_pointer(&rec_state, g_hash_table_unref);
 }
 
 static gboolean spec_from_json(JsonObject *o, DeviceSpec *s, GError **error)
@@ -94,12 +163,15 @@ static gboolean spec_from_json(JsonObject *o, DeviceSpec *s, GError **error)
     s->target_match = g_strdup(jobj_str(o, "target_match"));
     s->enabled = jobj_bool(o, "enabled", TRUE);
     s->start_paused = jobj_bool(o, "paused", FALSE);
+    s->auto_record = jobj_bool(o, "auto_record", cfg->auto_record);
+    s->auto_resume_min = MAX(0, (int)jobj_num(o, "auto_resume", cfg->auto_resume_min));
     s->origin = DEV_ORIGIN_RUNTIME;
     return TRUE;
 }
 
 gboolean devmgr_load(GError **error)
 {
+    load_recording_state();
     g_autoptr(GPtrArray) specs = config_load_device_specs(error);
     if (!specs)
         return FALSE;
@@ -241,6 +313,9 @@ gboolean devmgr_update_runtime(const char *name, JsonObject *patch, GError **err
         s.target_match = g_strdup(jobj_str(patch, "target_match"));
     }
     s.enabled = jobj_bool(patch, "enabled", s.enabled);
+    s.auto_record = jobj_bool(patch, "auto_record", s.auto_record);
+    if (json_object_has_member(patch, "auto_resume"))
+        s.auto_resume_min = MAX(0, (int)jobj_num(patch, "auto_resume", s.auto_resume_min));
     device_set_spec(d, &s);
     device_spec_clear(&s);
     persist();
@@ -277,7 +352,7 @@ void devmgr_toggle_pause_all(void)
             any_running = TRUE;
     for (GList *l = list; l; l = l->next) {
         if (any_running)
-            device_pause(l->data);
+            device_pause(l->data, -1);
         else
             device_resume(l->data);
     }
