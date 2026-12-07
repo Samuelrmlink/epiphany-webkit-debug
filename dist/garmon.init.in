@@ -1,0 +1,115 @@
+#!/bin/bash
+#
+# garmon        WebKit remote-inspector monitor daemon
+#
+# chkconfig:   2345 90 10
+# description: Attaches to WebKit remote inspector servers, records memory/CPU/GC/WebSocket \
+#              activity per session and serves a web UI.
+#
+### BEGIN INIT INFO
+# Provides:          garmon
+# Required-Start:    $network $remote_fs $syslog
+# Required-Stop:     $network $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: WebKit remote-inspector monitor
+### END INIT INFO
+
+prog=garmon
+exec="@CMAKE_INSTALL_FULL_BINDIR@/garmon"
+config="@CMAKE_INSTALL_FULL_SYSCONFDIR@/garmon/garmon.conf"
+user=garmon
+datadir=/var/lib/garmon
+rundir=/run/garmon
+pidfile=$rundir/garmon.pid
+GARMON_OPTS=""
+
+# Overrides (user, datadir, GARMON_OPTS) may be placed here:
+[ -e /etc/sysconfig/garmon ] && . /etc/sysconfig/garmon
+
+if [ -e /etc/rc.d/init.d/functions ]; then
+    . /etc/rc.d/init.d/functions
+    HAVE_FUNCTIONS=1
+fi
+
+prepare() {
+    id "$user" >/dev/null 2>&1 || user=root
+    mkdir -p "$datadir" "$rundir"
+    chown "$user": "$datadir" "$rundir"
+}
+
+is_running() {
+    [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
+}
+
+start() {
+    [ -x "$exec" ] || { echo "$exec not found"; exit 5; }
+    [ -f "$config" ] || { echo "$config not found"; exit 6; }
+    is_running && { echo "$prog is already running"; return 0; }
+    prepare
+    echo -n $"Starting $prog: "
+    args=(--config "$config" --data-dir "$datadir" --daemonize --pidfile "$pidfile" $GARMON_OPTS)
+    if [ -n "$HAVE_FUNCTIONS" ]; then
+        daemon --user="$user" --pidfile="$pidfile" "$exec" "${args[@]}"
+        retval=$?
+    else
+        if [ "$user" = root ]; then "$exec" "${args[@]}"; else runuser -u "$user" -- "$exec" "${args[@]}"; fi
+        retval=$?
+        [ $retval -eq 0 ] && echo "OK" || echo "FAILED"
+    fi
+    echo
+    return $retval
+}
+
+stop() {
+    echo -n $"Stopping $prog: "
+    if [ -n "$HAVE_FUNCTIONS" ]; then
+        killproc -p "$pidfile" "$prog"
+        retval=$?
+    else
+        if is_running; then
+            kill -TERM "$(cat "$pidfile")"
+            for _ in $(seq 1 50); do is_running || break; sleep 0.1; done
+        fi
+        is_running && retval=1 || retval=0
+        [ $retval -eq 0 ] && echo "OK" || echo "FAILED"
+    fi
+    echo
+    return $retval
+}
+
+reload() {
+    echo -n $"Reloading $prog configuration: "
+    if is_running; then
+        kill -HUP "$(cat "$pidfile")" && echo "OK"
+    else
+        echo "not running"
+        return 7
+    fi
+}
+
+rh_status() {
+    if [ -n "$HAVE_FUNCTIONS" ]; then
+        status -p "$pidfile" "$prog"
+    elif is_running; then
+        echo "$prog (pid $(cat "$pidfile")) is running"
+    else
+        echo "$prog is stopped"
+        return 3
+    fi
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop; start ;;
+    reload|force-reload) reload ;;
+    condrestart|try-restart) rh_status >/dev/null 2>&1 && { stop; start; } ;;
+    status) rh_status ;;
+    pause)  # release inspector connections on all devices (toggle)
+        is_running && kill -USR1 "$(cat "$pidfile")" ;;
+    *)
+        echo $"Usage: $0 {start|stop|status|restart|condrestart|try-restart|reload|force-reload|pause}"
+        exit 2
+esac
+exit $?

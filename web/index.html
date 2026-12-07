@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>garmon</title>
+<link rel="stylesheet" href="vendor/uPlot.min.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">garmon <span class="sub">WebKit inspector monitor</span></div>
+  <div class="top-actions">
+    <span id="conn" class="badge bad" title="Connection to the garmon daemon">offline</span>
+    <button id="pauseAll" class="ghost" title="Release all inspector connections (so Epiphany can attach)">Pause all</button>
+    <button id="resumeAll" class="ghost">Resume all</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <section>
+      <div class="sec-head">
+        <h2>Devices</h2>
+        <button id="addToggle" class="ghost small">+ Add</button>
+      </div>
+      <form id="addForm" class="card form hidden" autocomplete="off">
+        <label>Name <input name="name" placeholder="helm" pattern="[A-Za-z0-9_\-]+" title="letters, digits, - and _"></label>
+        <label>Host <input name="host" placeholder="192.168.1.50 or host:port" required></label>
+        <label>Port <input name="port" type="number" min="1" max="65535" placeholder="9222"></label>
+        <label>Target filter <input name="target_match" placeholder="(all WebPage targets)"></label>
+        <div class="row"><button type="submit">Add device</button><button type="button" class="ghost" id="addCancel">Cancel</button></div>
+        <div class="form-error" id="addError"></div>
+      </form>
+      <div id="devices"></div>
+    </section>
+    <section>
+      <div class="sec-head">
+        <h2>Sessions</h2>
+        <select id="sessFilter" title="Filter sessions by device"><option value="">All devices</option></select>
+      </div>
+      <div id="sessions" class="sessions"></div>
+    </section>
+  </aside>
+
+  <main class="main">
+    <div id="empty" class="empty">
+      <p>Select a session on the left, or add a device to start monitoring.</p>
+    </div>
+    <div id="view" class="hidden">
+      <div class="view-head">
+        <div class="title">
+          <h1 id="vTitle"></h1>
+          <div id="vMeta" class="meta"></div>
+        </div>
+        <div class="controls">
+          <div class="seg" id="spans">
+            <button data-span="300">5m</button><button data-span="900">15m</button><button data-span="3600">1h</button><button data-span="0">All</button>
+          </div>
+          <label class="chk" title="Keep the newest data in view"><input type="checkbox" id="follow"> Follow live</label>
+          <button id="zoomOut" class="ghost" title="Zoom out">−</button>
+          <button id="zoomIn" class="ghost" title="Zoom in">+</button>
+          <button id="panL" class="ghost" title="Pan left">◀</button>
+          <button id="panR" class="ghost" title="Pan right">▶</button>
+          <button id="gcBtn" class="ghost" title="Force a JavaScript garbage collection on the device">GC</button>
+          <button id="snapBtn" class="ghost" title="Take a JavaScriptCore heap snapshot (heavy on the device)">Heap snapshot</button>
+          <a id="rawBtn" class="button ghost" download>Download NDJSON</a>
+        </div>
+      </div>
+      <div class="hint">Drag across a chart to zoom, scroll the wheel to zoom around the cursor, double-click to show everything.</div>
+      <div id="stats" class="stats"></div>
+      <div class="charts">
+        <div class="chart-box"><h3>Memory <span class="h3sub">by category (stacked)</span></h3><div id="cMem"></div></div>
+        <div class="chart-box"><h3>CPU <span class="h3sub">% of one core, total and busiest threads</span></h3><div id="cCpu"></div></div>
+        <div class="chart-box"><h3>Main-thread latency <span class="h3sub">round trip of a no-op evaluate, ms</span></h3><div id="cLat"></div></div>
+        <div class="chart-box"><h3>WebSocket traffic <span class="h3sub">frames/s and KB/s</span></h3><div id="cWs"></div></div>
+        <div class="chart-box hidden" id="scriptBox"><h3>Script busy <span class="h3sub">ms of JS per second</span></h3><div id="cScript"></div></div>
+      </div>
+      <div class="events-head">
+        <h2>Events in view <span id="evCount" class="h3sub"></span></h2>
+        <div id="evKinds" class="ev-kinds"></div>
+      </div>
+      <div class="table-wrap">
+        <table class="events">
+          <thead><tr><th>Time</th><th>Kind</th><th>Detail</th></tr></thead>
+          <tbody id="evBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="vendor/uPlot.iife.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

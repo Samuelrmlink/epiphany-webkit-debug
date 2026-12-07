@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/garmon/web">
+    <file>index.html</file>
+    <file>app.js</file>
+    <file>style.css</file>
+    <file>vendor/uPlot.iife.min.js</file>
+    <file>vendor/uPlot.min.css</file>
+  </gresource>
+</gresources>

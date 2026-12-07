@@ -1,0 +1,244 @@
+# garmon — WebKit remote-inspector monitor
+
+`garmon` is a small Linux daemon (C, GLib/libsoup) that attaches to the **WebKit remote
+inspector** of one or more devices — e.g. the WPE/WebKitGTK browser inside a Garmin GPSMAP
+9x22 MFD with debug mode enabled — and records, over long periods:
+
+* **memory** by category (JavaScript heap, JIT, images, layers, page, other) every 500 ms
+* **CPU** usage, total and per thread, every 500 ms
+* **garbage collections** (full/partial, duration), **memory-pressure** events
+* **main-thread latency** (round trip of a no-op `Runtime.evaluate`) and **stalls**
+* **WebSocket** activity (frames/s and bytes/s per direction; optionally every frame/payload)
+* HTTP requests, **console** messages, navigations / web-process swaps
+* on-demand **GC** and **JavaScriptCore heap snapshots** (with a top-classes summary)
+
+It reconnects automatically when the device, the web process or the network goes away, writes
+**one NDJSON file per session** (a new session starts on every (re)attach), and serves a **web
+UI** with live and historical, zoomable charts on a non-standard port (default **9480**). The UI
+receives live updates over a WebSocket.
+
+It talks the same protocol Epiphany uses for `inspector://<ip>:9222`, so no change on the
+device is required.
+
+---
+
+## Build (Rocky Linux / RHEL 10)
+
+```sh
+sudo dnf install gcc cmake ninja-build glib2-devel libsoup3-devel json-glib-devel
+cmake -S . -B build -G Ninja
+ninja -C build
+ctest --test-dir build          # unit tests (wire framing, parsing)
+```
+
+The web UI (including the vendored [uPlot](https://github.com/leeoniya/uPlot) chart library,
+MIT) is compiled into the binary, so it needs no internet access.
+
+## Run
+
+```sh
+# one device
+./build/garmon --device 192.168.1.50
+
+# several devices, named, with a non-default inspector port
+./build/garmon -d helm=192.168.1.50 -d flybridge=192.168.1.51:9333 --http-port 9480
+
+# then open  http://<this-host>:9480/
+```
+
+Devices can also be added, edited, paused and removed **at runtime** from the web UI (or
+the REST API). Those are persisted in `<data-dir>/devices.json` and restored on restart.
+
+### Options
+
+| option | default | |
+|---|---|---|
+| `-d, --device [NAME=]HOST[:PORT]` | – | device to monitor (repeatable); port defaults to 9222 |
+| `-c, --config FILE` | `/etc/garmon/garmon.conf` if present | config file (see `dist/garmon.conf`) |
+| `-p, --http-port PORT` | 9480 | web UI / API / WebSocket port |
+| `-b, --bind ADDR` | 0.0.0.0 | listen address (`::` for dual stack) |
+| `-D, --data-dir DIR` | `$STATE_DIRECTORY`, `/var/lib/garmon` as root, else `./data` | where sessions are written |
+| `-m, --target-match STR` | all | only attach to WebPage targets whose name/URL contains STR |
+| `--no-network` | network on | disable the Network domain (no WebSocket/HTTP data) |
+| `--ws-frames` | off | one record per WebSocket frame instead of 1 s aggregates |
+| `--record-payloads` | off | also store WebSocket payloads (≤1 MB each; implies `--ws-frames`) |
+| `--script-profiler` | off | JS busy-time per second via ScriptProfiler |
+| `--ping-interval S` | 2 | main-thread latency ping (0 = off) |
+| `--stall-timeout S` | 10 | unanswered ping ⇒ `stall` event; no data at all for 3× ⇒ reconnect |
+| `--max-backoff S` | 30 | reconnect backoff ceiling (1, 2, 4 … S seconds) |
+| `--connect-timeout S` | 10 | TCP connect + handshake timeout |
+| `--retention-days N` | 0 (keep) | delete finished sessions older than N days |
+| `--start-paused` | off | start with all devices paused |
+| `--auth-token T` | none | require `?token=T` (sets a cookie) or `Authorization: Bearer T` |
+| `--daemonize`, `--pidfile F` | off | classic double-fork daemon (logs to syslog) |
+| `-l, --log-level` | message | error, warning, message, info, debug |
+
+Signals: `SIGTERM`/`SIGINT` close all sessions cleanly; `SIGHUP` re-reads the `[device:*]`
+sections of the config file (added devices start, removed ones stop, changed ones restart);
+`SIGUSR1` pauses all devices, or resumes them if they are all paused.
+
+## Install as a service
+
+```sh
+sudo cmake --install build      # /usr/local/bin/garmon, /etc/garmon/garmon.conf (kept if it exists),
+                                # /etc/systemd/system/garmon.service, /etc/rc.d/init.d/garmon,
+                                # /etc/sysusers.d/garmon.conf
+sudo systemd-sysusers           # creates the 'garmon' system user
+sudoedit /etc/garmon/garmon.conf   # add [device:NAME] sections
+sudo systemctl daemon-reload
+sudo systemctl enable --now garmon
+sudo firewall-cmd --permanent --add-port=9480/tcp && sudo firewall-cmd --reload
+journalctl -u garmon -f
+```
+
+`systemctl reload garmon` sends SIGHUP. Data goes to `/var/lib/garmon`.
+
+**SysV init** (for systems without systemd): `/etc/rc.d/init.d/garmon {start|stop|restart|reload|status|pause}`.
+It runs `garmon --daemonize` as user `garmon` (pidfile `/run/garmon/garmon.pid`, data
+`/var/lib/garmon`). Extra options go in `GARMON_OPTS` in `/etc/sysconfig/garmon`. Enable it with
+`chkconfig --add garmon`.
+
+## Using it alongside Epiphany
+
+The device's inspector server accepts **one client at a time**. While garmon is attached,
+Epiphany can't attach. On older WebKit a second client silently takes over from the first; on
+recent WebKit it is refused. To use Epiphany:
+
+1. press **Pause** on the device in the UI (or `POST /api/devices/NAME/pause`, or `kill -USR1`).
+   garmon ends the session and closes its connection;
+2. use Epiphany with `inspector://IP:9222`, then close the inspector window;
+3. press **Resume**. A new session starts.
+
+If garmon finds another client already attached, its handshake goes unanswered. The device
+then shows *"no handshake reply: another inspector client (e.g. Epiphany) is probably
+attached"*, and garmon keeps retrying with backoff.
+
+## Web UI
+
+* **Devices**: state of each device (`attached`, `connected · no targets`, `waiting`,
+  `paused`, …), the last error, and the current memory/CPU/latency of each attached page.
+  Click a page to open its live session.
+* **Sessions**: every session, newest first, with duration, end reason and peak memory.
+  Possible end reasons are `disconnect`, `target-closed` (web process exited or crashed),
+  `stall`, `paused`, `shutdown`, `removed`, `reconfigured`, and `unclean` (garmon itself was
+  killed).
+* **Charts**: memory (stacked by category), CPU (total and busiest threads), main-thread
+  latency, WebSocket rates, and JS busy time. Cursors and zoom are synchronized across all
+  charts. Vertical markers show full GCs, memory pressure, console errors, stalls,
+  navigations, heap snapshots and WebSocket open/close.
+  * Drag to zoom, mouse wheel to zoom around the cursor, double-click to show the whole session.
+  * ◀ ▶ pan; 5m/15m/1h/All set the window from the end of the session.
+  * *Follow live* keeps the newest data in view. If the session ends and a new one starts on
+    the same device (crash, reconnect), the view switches to the new one automatically.
+  * Long ranges are downsampled on the server into per-pixel buckets (average, plus min/max
+    for total memory, CPU and latency). Zooming in fetches the full-resolution samples, so
+    past sessions zoom just as well as live ones.
+* **Events in view**: a table of the events in the visible range, filterable by kind. Click a
+  row to zoom to ±30 s around it.
+* **GC** and **Heap snapshot** buttons. Snapshots are saved in `<data-dir>/snapshots/`; you can
+  load the JSON into the Web Inspector's Memory tab.
+
+## Data format
+
+```
+<data-dir>/
+  sessions/<device>/<device>_<UTCstart>_<conn>-<target>.ndjson   one file per session
+  index.json        session index (derived; rebuilt from the files at startup)
+  devices.json      devices added at runtime
+  snapshots/        heap snapshots
+```
+
+Each line is one JSON object, with `k` = kind and `t` = UNIX time (seconds, ms precision) at
+which garmon received the data:
+
+```json
+{"k":"session","t":…,"v":1,"id":"helm_20261207T153547Z_1-1","device":"helm","addr":"192.168.1.50:9222","name":"…","url":"…","caps":[…]}
+{"k":"mem","t":…,"js":8200358,"jit":0,"images":12010000,"layers":4000000,"page":0,"other":48002000,"total":72212358}
+{"k":"cpu","t":…,"usage":30.09,"threads":[{"n":"Main Thread","u":18.81,"type":"main"},…]}
+{"k":"lat","t":…,"ms":0.56}
+{"k":"gc","t":…,"type":"full","dur_ms":4.2}
+{"k":"wsr","t":…,"rx_n":23,"rx_b":25340,"tx_n":4,"tx_b":16}          per-second WebSocket aggregate
+{"k":"ws","t":…,"dir":"rx","req":"…","op":1,"len":812,"data":"…"}    with --ws-frames / --record-payloads
+{"k":"ws_open"|"ws_close"|"ws_err"|"ws_hs",…}   {"k":"net","ph":"start|resp|done|fail",…}
+{"k":"console","t":…,"level":"error","text":"…","url":"…","line":42}
+{"k":"pressure"|"stall"|"stall_end"|"nav"|"note"|"heap"|"info",…}
+{"k":"end","t":…,"reason":"disconnect","peak_mem":76767412}
+```
+
+Files are append-only and flushed every second (fsync every 10 s), so a crash loses at most a
+few seconds. A file without an `end` line is listed as `unclean`.
+
+Sizes are in bytes. CPU `usage` is a percentage of one core, so it can exceed 100 on
+multi-core devices. On Linux, WebKit's memory categories add up to roughly the web process's
+private resident memory; `jit` and `page` are always 0 there.
+
+## REST / WebSocket API
+
+| | |
+|---|---|
+| `GET /api/status` | all devices with state, capabilities, targets and current values |
+| `GET /api/devices` · `POST /api/devices` `{name?,host,port?,target_match?}` | list / add a runtime device |
+| `PATCH /api/devices/NAME` `{host?,port?,target_match?,enabled?}` · `DELETE /api/devices/NAME` | edit / remove a runtime device |
+| `POST /api/devices/NAME/pause` · `…/resume` | release / re-acquire the inspector |
+| `POST /api/devices/NAME/command` `{cmd:"gc"\|"heap-snapshot", session?}` | run a command on the device |
+| `GET /api/sessions?device=` | session index |
+| `GET /api/sessions/ID/series?from=&to=&last=&points=` | downsampled series and events for a range |
+| `GET /api/sessions/ID/raw` | the NDJSON file |
+| `WS /ws` | server pushes `status`, `session` (start/end), `tick` (session has new data) and `rec` (every live record). Client sends `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?}`, `{cmd:"pause-all"\|"resume-all"}` |
+
+## How it works
+
+WebKitGTK/WPE (since 2.28) run the remote inspector server (`WEBKIT_INSPECTOR_SERVER=ip:port`)
+as a small binary protocol over TCP (`WTF::SocketConnection`). Each message is:
+
+```
+uint32 bodySize (big-endian) | uint8 flags (bit0 = little-endian GVariant) | name\0 | GVariant params
+```
+
+1. Client → `SetupInspectorClient (ay)` with a backend-commands hash. garmon sends a
+   deliberately wrong hash, so that the server replies `DidSetupInspectorClient (ay)` with its
+   full `InspectorBackendCommands.js`. That file lists the protocol domains the device was built
+   with, and garmon uses it to detect, for example, whether `Memory`/`CPUProfiler` exist (they
+   need `ENABLE_RESOURCE_USAGE`).
+2. Server → `SetTargetList (ta(tsssb))` for each web process: (targetID, type, name, url,
+   hasLocalDebugger). An empty list means that process went away. garmon attaches to every
+   `WebPage` target with `Setup (tt)`.
+3. Messages are exchanged with `SendMessageToBackend` / `SendMessageToFrontend (tts)`, each
+   carrying an inspector-protocol JSON string. For WebPage targets, the page's agents live
+   behind the **Target** domain. garmon waits for `Target.targetCreated` (type `page`), wraps
+   its commands in `Target.sendMessageToTarget` and unwraps
+   `Target.dispatchMessageFromTarget`. `Target.didCommitProvisionalTarget` (a navigation into
+   a new web process) re-enables tracking on the new page target.
+4. It enables `Memory.enable` + `Memory.startTracking`, `CPUProfiler.startTracking`,
+   `Heap.enable`, `Console.enable`, `Network.enable` and (optionally)
+   `ScriptProfiler.startTracking`, then records the resulting events.
+
+Reconnection works like this. A socket error or EOF, a protocol error, or 3× `stall-timeout`
+with no data at all from an attached page ends its sessions and schedules a reconnect with
+exponential backoff. TCP keepalive (10 s idle, 3 × 5 s probes) and `TCP_USER_TIMEOUT` detect a
+device that disappeared from the network.
+
+### Caveats
+
+* Timestamps are when garmon **received** the data. WebKit's own event timestamps are relative
+  to the inspected page's stopwatch, so they aren't used.
+* With the Network domain enabled, WebKit keeps copies of resource bodies for the inspector,
+  which uses some memory on the device. Use `--no-network` to measure without it (WebSocket
+  data then isn't available).
+* A heap snapshot pauses the page and can need a lot of memory on the device.
+* WebKit has no per-allocation tracking. "Allocations" are visible as JS heap growth between
+  GCs, GC frequency and duration, and heap-snapshot class summaries.
+
+## Testing without a device
+
+`build/mock_device` speaks the same protocol and produces synthetic data:
+
+```sh
+./build/mock_device --port 9222 --crash-every 60 --nav-after 20 &
+./build/garmon -d mock=127.0.0.1:9222 -D /tmp/garmon-data
+# kill -USR1 <mock pid>  simulates a web-process crash; --hang-after/--drop-after/--no-memory test other paths
+```
+
+To test against a real WebKit, run any WebKitGTK/WPE browser with
+`WEBKIT_INSPECTOR_SERVER=127.0.0.1:9222` and developer extras enabled (e.g. WebKit's
+`MiniBrowser --enable-developer-extras=true URL`), then point garmon at `127.0.0.1:9222`.

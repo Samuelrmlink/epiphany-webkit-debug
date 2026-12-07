@@ -1,0 +1,654 @@
+/* garmon web UI: device status, session browser, zoomable charts (uPlot), live updates over /ws. */
+'use strict';
+
+const $ = (s, el = document) => el.querySelector(s);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+};
+
+const MARKER_KINDS = ['gc', 'pressure', 'console', 'stall', 'nav', 'heap', 'ws_open', 'ws_close', 'ws_err'];
+const DEFAULT_HIDDEN = new Set(['net', 'ws_hs', 'info']);
+
+const state = {
+  devices: [],
+  sessions: [],
+  sel: null,          // selected session id
+  view: null,         // {from, to} explicit zoom, or null
+  span: 900,          // seconds shown from the end when no explicit view (0 = all)
+  follow: false,
+  data: null,
+  hiddenKinds: new Set(DEFAULT_HIDDEN),
+  fetching: false,
+  refetch: false,
+};
+let charts = [];
+let ws = null, wsDelay = 1000, reqSeq = 0;
+
+/* ---------- formatting ---------- */
+const cssv = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function fmtBytes(b, dec = 1) {
+  if (b === null || b === undefined || !isFinite(b)) return '–';
+  const a = Math.abs(b);
+  if (a >= 1e9) return (b / 1e9).toFixed(2) + ' GB';
+  if (a >= 1e6) return (b / 1e6).toFixed(dec) + ' MB';
+  if (a >= 1e3) return (b / 1e3).toFixed(dec) + ' KB';
+  return Math.round(b) + ' B';
+}
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+function fmtClock(t, ms = false) {
+  const d = new Date(t * 1000);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` + (ms ? '.' + pad(d.getMilliseconds(), 3) : '');
+}
+function fmtDate(t) {
+  const d = new Date(t * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${fmtClock(t)}`;
+}
+function fmtDur(s) {
+  if (!isFinite(s)) return '–';
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(x)}s` : `${x}s`;
+}
+const fmtNum = (v, d = 1) => (v === null || v === undefined || !isFinite(v)) ? '–' : v.toFixed(d);
+
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), 4000);
+}
+
+/* ---------- server API ---------- */
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  let j = {};
+  try { j = await r.json(); } catch (e) { /* empty */ }
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function wsSend(obj) {
+  if (!ws || ws.readyState !== 1) { toast('Not connected to garmon'); return; }
+  obj.req = ++reqSeq;
+  ws.send(JSON.stringify(obj));
+}
+
+function connectWs() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => {
+    wsDelay = 1000;
+    setBadge($('#conn'), 'online', 'good');
+    loadSessions();
+  };
+  ws.onclose = () => {
+    setBadge($('#conn'), 'offline – reconnecting', 'bad');
+    setTimeout(connectWs, wsDelay);
+    wsDelay = Math.min(wsDelay * 2, 10000);
+  };
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    onWsMessage(m);
+  };
+}
+
+function onWsMessage(m) {
+  switch (m.type) {
+    case 'status':
+      state.devices = m.devices || [];
+      renderDevices();
+      break;
+    case 'session': {
+      const s = m.session;
+      loadSessions().then(() => {
+        const cur = currentEntry();
+        // Follow-live: when the watched device starts a new session (reconnect / crash
+        // recovery), switch to it automatically.
+        if (m.event === 'start' && state.follow && cur && cur.device === s.device && !cur.live &&
+            (!cur.name || cur.name === s.name)) {
+          toast(`New session on ${s.device} – switching`);
+          selectSession(s.id, { keepFollow: true });
+        } else if (cur && cur.id === s.id) {
+          renderHeader();
+        }
+      });
+      break;
+    }
+    case 'tick':
+      if (state.sel && state.follow && (m.sessions || []).includes(state.sel)) fetchSeries();
+      break;
+    case 'ack':
+      if (!m.ok) toast('Error: ' + m.error);
+      break;
+    case 'rec':
+      if (m.rec && m.rec.k === 'heap' && m.session === state.sel)
+        toast(`Heap snapshot: ${m.rec.nodes ?? '?'} objects, ${fmtBytes(m.rec.size)} (saved ${m.rec.file})`);
+      break;
+  }
+}
+
+/* ---------- devices ---------- */
+function setBadge(b, text, cls) {
+  b.textContent = text;
+  b.className = 'badge ' + cls;
+}
+const STATE_CLASS = { attached: 'good', connected: 'good', connecting: 'warn', handshake: 'warn', waiting: 'bad', paused: 'muted', disabled: 'muted' };
+
+function renderDevices() {
+  const root = $('#devices');
+  root.replaceChildren();
+  if (!state.devices.length) root.append(el('div', { class: 'card dev-addr' }, 'No devices yet. Add one above, pass --device on the command line, or add a [device:NAME] section to the config file.'));
+  for (const d of state.devices) {
+    const label = d.state === 'connected' ? 'connected · no targets' :
+      d.state === 'waiting' ? `retry in ≤${d.next_retry_s}s` : d.state;
+    const actions = el('div', { class: 'row' },
+      d.paused
+        ? el('button', { class: 'ghost small', onclick: () => wsSend({ cmd: 'resume', device: d.name }) }, 'Resume')
+        : el('button', { class: 'ghost small', title: 'Release the inspector connection so Epiphany can attach', onclick: () => wsSend({ cmd: 'pause', device: d.name }) }, 'Pause'),
+      d.origin === 'runtime' ? el('button', { class: 'ghost small', onclick: () => editDevice(d) }, 'Edit') : null,
+      d.origin === 'runtime' ? el('button', { class: 'ghost small', onclick: () => removeDevice(d) }, 'Remove') : null,
+      el('button', { class: 'ghost small', onclick: () => { $('#sessFilter').value = d.name; renderSessions(); } }, 'Sessions'));
+    const card = el('div', { class: 'card' },
+      el('div', { class: 'dev-head' },
+        el('span', { class: 'dev-name' }, d.name),
+        el('span', { class: 'badge ' + (STATE_CLASS[d.state] || 'muted') }, label)),
+      el('div', { class: 'dev-addr' }, `${d.host}:${d.port} · ${d.origin}` + (d.target_match ? ` · filter “${d.target_match}”` : '') +
+        (d.reconnects ? ` · ${d.reconnects} reconnects` : '')),
+      d.last_error && d.state !== 'attached' ? el('div', { class: 'dev-err' }, d.last_error) : null,
+      d.caps && !d.caps.includes('memory') ? el('div', { class: 'dev-err' }, 'Memory/CPU tracking not available in this WebKit build') : null,
+      ...(d.targets || []).map((t) => el('div', {
+        class: 'dev-target', title: t.url,
+        onclick: () => { if (t.session) selectSession(t.session, { follow: true }); }
+      },
+        el('div', { class: 'tn' }, t.name || t.url || t.id),
+        el('div', { class: 'tv' },
+          `mem ${fmtBytes(t.mem)} (peak ${fmtBytes(t.peak_mem)}) · cpu ${fmtNum(t.cpu)}% · lat ${fmtNum(t.lat_ms)} ms` +
+          (t.stalled ? ' · STALLED' : '') + (t.tracking ? '' : ' · waiting for page') +
+          (t.missing && t.missing.length ? ` · unavailable: ${t.missing.join(', ')}` : '')))),
+      actions);
+    root.append(card);
+  }
+  const f = $('#sessFilter'), cur = f.value;
+  const names = state.devices.map((d) => d.name);
+  const known = new Set([...names, ...state.sessions.map((s) => s.device)]);
+  f.replaceChildren(el('option', { value: '' }, 'All devices'), ...[...known].sort().map((n) => el('option', { value: n }, n)));
+  f.value = known.has(cur) ? cur : '';
+}
+
+async function removeDevice(d) {
+  if (!confirm(`Stop monitoring ${d.name} (${d.host})? Recorded sessions are kept.`)) return;
+  try { await api('/api/devices/' + encodeURIComponent(d.name), { method: 'DELETE' }); }
+  catch (e) { toast(e.message); }
+}
+
+async function editDevice(d) {
+  const host = prompt(`Host (or host:port) for ${d.name}`, `${d.host}:${d.port}`);
+  if (host === null) return;
+  const tm = prompt('Target filter (substring of page name/URL; empty = all WebPage targets)', d.target_match || '');
+  if (tm === null) return;
+  try { await api('/api/devices/' + encodeURIComponent(d.name), { method: 'PATCH', body: JSON.stringify({ host, target_match: tm }) }); }
+  catch (e) { toast(e.message); }
+}
+
+function setupAddForm() {
+  const form = $('#addForm');
+  $('#addToggle').onclick = () => form.classList.toggle('hidden');
+  $('#addCancel').onclick = () => form.classList.add('hidden');
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const body = { host: fd.get('host').trim() };
+    if (fd.get('name').trim()) body.name = fd.get('name').trim();
+    if (fd.get('port')) body.port = Number(fd.get('port'));
+    if (fd.get('target_match').trim()) body.target_match = fd.get('target_match').trim();
+    try {
+      await api('/api/devices', { method: 'POST', body: JSON.stringify(body) });
+      form.reset();
+      form.classList.add('hidden');
+      $('#addError').textContent = '';
+    } catch (e) { $('#addError').textContent = e.message; }
+  };
+}
+
+/* ---------- sessions ---------- */
+async function loadSessions() {
+  try { state.sessions = await api('/api/sessions'); } catch (e) { return; }
+  renderSessions();
+  renderDevices();
+}
+const currentEntry = () => state.sessions.find((s) => s.id === state.sel);
+
+function renderSessions() {
+  const filter = $('#sessFilter').value;
+  const root = $('#sessions');
+  root.replaceChildren();
+  const list = state.sessions.filter((s) => !filter || s.device === filter).slice(0, 400);
+  if (!list.length) root.append(el('div', { class: 'dev-addr' }, 'No sessions recorded yet.'));
+  for (const s of list) {
+    const dur = (s.live ? Date.now() / 1000 : s.end) - s.start;
+    root.append(el('div', { class: 'sess' + (s.id === state.sel ? ' active' : ''), onclick: () => selectSession(s.id, { follow: s.live }) },
+      el('div', { class: 's1' },
+        el('span', {}, s.live ? el('span', { class: 'live-dot', title: 'live' }) : null, `${s.device} · ${fmtDate(s.start)}`),
+        el('span', {}, fmtDur(dur))),
+      el('div', { class: 's2' }, `${s.name || s.url || ''} · ${s.live ? 'live' : s.reason}` + (s.peak_mem ? ` · peak ${fmtBytes(s.peak_mem)}` : ''))));
+  }
+}
+
+function selectSession(id, opts = {}) {
+  const entry = state.sessions.find((s) => s.id === id);
+  state.sel = id;
+  state.view = null;
+  state.data = null;
+  if (!opts.keepFollow) {
+    state.follow = !!(opts.follow ?? (entry && entry.live));
+    state.span = state.follow ? (state.span || 900) : 0;
+  }
+  $('#follow').checked = state.follow;
+  markSpan();
+  $('#empty').classList.add('hidden');
+  $('#view').classList.remove('hidden');
+  if (!charts.length) buildCharts();
+  renderHeader();
+  renderSessions();
+  fetchSeries();
+}
+
+function renderHeader() {
+  const s = currentEntry();
+  if (!s) return;
+  $('#vTitle').textContent = `${s.device} — ${s.name || s.url || 'session'}`;
+  const end = s.live ? 'live' : `ended ${fmtDate(s.end)} (${s.reason})`;
+  $('#vMeta').textContent = `${s.url || ''} · started ${fmtDate(s.start)} · ${end} · ${s.id}`;
+  $('#rawBtn').href = `/api/sessions/${encodeURIComponent(s.id)}/raw`;
+  $('#gcBtn').disabled = $('#snapBtn').disabled = !s.live;
+}
+
+function markSpan() {
+  for (const b of document.querySelectorAll('#spans button'))
+    b.classList.toggle('on', !state.view && Number(b.dataset.span) === state.span);
+}
+
+/* ---------- data fetch ---------- */
+async function fetchSeries() {
+  if (!state.sel) return;
+  if (state.fetching) { state.refetch = true; return; }
+  state.fetching = true;
+  const id = state.sel;
+  const width = Math.max(300, $('#cMem').clientWidth || 1000);
+  const q = new URLSearchParams({ points: String(Math.round(width * 1.2)) });
+  try {
+    // Resolve "last N seconds" against the session's own clock (via its full range).
+    if (state.view) { q.set('from', state.view.from); q.set('to', state.view.to); }
+    else if (state.span > 0) {
+      const probe = state.data && state.data.id === id ? state.data.full : null;
+      if (probe && !state.follow) { q.set('from', probe[1] - state.span); q.set('to', probe[1]); }
+      else q.set('last', state.span);
+    }
+    const d = await api(`/api/sessions/${encodeURIComponent(id)}/series?` + q);
+    if (state.sel === id) {
+      state.data = d;
+      render();
+    }
+  } catch (e) {
+    toast('Loading series failed: ' + e.message);
+  } finally {
+    state.fetching = false;
+    if (state.refetch) { state.refetch = false; fetchSeries(); }
+  }
+}
+
+let fetchTimer;
+function fetchSoon() {
+  clearTimeout(fetchTimer);
+  fetchTimer = setTimeout(fetchSeries, 150);
+}
+
+/* ---------- charts ---------- */
+const MEM_KEYS = [['js', 'JavaScript', '--c1'], ['jit', 'JIT', '--c4'], ['images', 'Images', '--c3'],
+  ['layers', 'Layers', '--c2'], ['page', 'Page', '--c5'], ['other', 'Other', '--c6']];
+const THREAD_COLORS = ['--c2', '--c3', '--c4', '--c5', '--c6', '--c7'];
+let progScale = false;
+
+function setView(from, to) {
+  if (from === null) {
+    state.view = null;
+    state.span = 0;
+  } else {
+    const full = state.data ? state.data.full : null;
+    if (full) {  // don't zoom out beyond the data
+      const w = to - from, fw = full[1] - full[0];
+      if (w >= fw) { from = full[0]; to = full[1]; }
+      else {
+        if (from < full[0]) { to += full[0] - from; from = full[0]; }
+        if (to > full[1]) { from -= to - full[1]; to = full[1]; }
+      }
+    }
+    state.view = { from, to };
+  }
+  state.follow = false;
+  $('#follow').checked = false;
+  markSpan();
+  if (state.view) applyX(state.view.from, state.view.to);
+  fetchSoon();
+}
+
+function applyX(min, max) {
+  progScale = true;
+  for (const u of charts) u.setScale('x', { min, max });
+  progScale = false;
+}
+
+function markersPlugin() {
+  return {
+    hooks: {
+      draw: (u) => {
+        const d = state.data;
+        if (!d || !d.events) return;
+        const ctx = u.ctx, { left, top, width, height } = u.bbox;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(left, top, width, height);
+        ctx.clip();
+        for (const e of d.events) {
+          if (!MARKER_KINDS.includes(e.k) || state.hiddenKinds.has(e.k)) continue;
+          let color, full = true, dash = null;
+          switch (e.k) {
+            case 'gc': color = cssv('--ev-gc'); full = e.type === 'full'; break;
+            case 'pressure': color = cssv('--ev-pressure'); break;
+            case 'console': if (e.level !== 'error') continue; color = cssv('--ev-error'); break;
+            case 'stall': color = cssv('--ev-stall'); dash = [4, 3]; break;
+            case 'nav': color = cssv('--ev-nav'); break;
+            case 'heap': color = cssv('--ev-heap'); break;
+            default: color = cssv('--ev-ws'); dash = [2, 3];
+          }
+          const x = Math.round(u.valToPos(e.t, 'x', true)) + 0.5;
+          if (x < left || x > left + width) continue;
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = full ? 0.8 : 0.35;
+          ctx.lineWidth = devicePixelRatio;
+          ctx.setLineDash(dash ? dash.map((v) => v * devicePixelRatio) : []);
+          ctx.beginPath();
+          const y0 = full ? top : top + height * 0.85;
+          ctx.moveTo(x, y0);
+          ctx.lineTo(x, top + height);
+          ctx.stroke();
+        }
+        ctx.restore();
+      },
+    },
+  };
+}
+
+function wheelZoomPlugin() {
+  return {
+    hooks: {
+      ready: (u) => {
+        u.over.addEventListener('wheel', (e) => {
+          if (!state.data) return;
+          e.preventDefault();
+          const rect = u.over.getBoundingClientRect();
+          const xv = u.posToVal(e.clientX - rect.left, 'x');
+          const { min, max } = u.scales.x;
+          const f = e.deltaY < 0 ? 0.75 : 1 / 0.75;
+          setView(xv - (xv - min) * f, xv + (max - xv) * f);
+        }, { passive: false });
+        u.over.addEventListener('dblclick', () => setView(null));
+      },
+    },
+  };
+}
+
+function baseOpts(height, series, axes) {
+  const axis = cssv('--axis'), grid = cssv('--grid');
+  const ax = (o = {}) => ({ stroke: axis, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 }, ...o });
+  // Identical left/right gutters on every chart keep the plot areas (and the synced
+  // cursor / event markers) vertically aligned.
+  axes = axes.map((a, i) => ({ ...a, size: i === 0 ? 76 : 56 }));
+  if (axes.length < 2) axes.push({ side: 1, size: 56, values: () => [], grid: { show: false }, ticks: { show: false } });
+  return {
+    width: Math.max(300, $('#cMem').clientWidth || 800),
+    height,
+    series: [{}, ...series],
+    axes: [ax(), ...axes.map(ax)],
+    scales: { x: { time: true } },
+    cursor: {
+      sync: { key: 'garmon', setSeries: false },
+      drag: { x: true, y: false, setScale: false },
+      bind: { dblclick: () => null },
+    },
+    legend: { live: true },
+    plugins: [markersPlugin(), wheelZoomPlugin()],
+    hooks: {
+      setSelect: [(u) => {
+        if (u.select.width < 4) return;
+        const a = u.posToVal(u.select.left, 'x'), b = u.posToVal(u.select.left + u.select.width, 'x');
+        u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
+        setView(a, b);
+      }],
+    },
+  };
+}
+
+function line(label, colorVar, extra = {}) {
+  return { label, stroke: cssv(colorVar), width: 1.5, points: { show: false }, spanGaps: false, ...extra };
+}
+
+// Memory series hold cumulative values for stacking; legend shows the raw category value.
+let memRaw = [];
+function buildCharts() {
+  for (const u of charts) u.destroy();
+  charts = [];
+  const bytesAxis = { values: (u, sp) => sp.map((v) => fmtBytes(v, 0)), size: 70 };
+  const memSeries = MEM_KEYS.map(([k, label, c], i) => ({
+    ...line(label, c, { fill: cssv(c) + '55', width: 1 }),
+    value: (u, v, si, di) => (di === null || di === undefined) ? '–' : fmtBytes(memRaw[i] && memRaw[i][di]),
+  }));
+  memSeries.push(line('Total', '--text', { width: 1.5, value: (u, v) => fmtBytes(v) }));
+  memSeries.push(line('Total (max in bucket)', '--text', { width: 1, dash: [3, 3], value: (u, v) => fmtBytes(v), show: true }));
+  const memOpts = baseOpts(260, memSeries, [bytesAxis]);
+  memOpts.bands = MEM_KEYS.slice(1).map((_, i) => ({ series: [i + 2, i + 1] }));
+  charts.push(new uPlot(memOpts, [[], ...memSeries.map(() => [])], $('#cMem')));
+
+  const cpuSeries = [line('Total %', '--c1', { width: 2, value: (u, v) => fmtNum(v) + '%' }),
+    ...THREAD_COLORS.map((c, i) => line(`thread ${i + 1}`, c, { width: 1, value: (u, v) => fmtNum(v) + '%' }))];
+  charts.push(new uPlot(baseOpts(200, cpuSeries, [{ values: (u, sp) => sp.map((v) => v + '%'), size: 50 }]),
+    [[], ...cpuSeries.map(() => [])], $('#cCpu')));
+
+  const latSeries = [line('Latency', '--c3', { value: (u, v) => fmtNum(v, 2) + ' ms' }),
+    line('Latency (max in bucket)', '--c3', { width: 1, dash: [3, 3], value: (u, v) => fmtNum(v, 2) + ' ms' })];
+  charts.push(new uPlot(baseOpts(150, latSeries, [{ values: (u, sp) => sp.map((v) => v + ' ms'), size: 60 }]),
+    [[], [], []], $('#cLat')));
+
+  const wsSeries = [line('RX frames/s', '--c2', { value: (u, v) => fmtNum(v) }),
+    line('TX frames/s', '--c4', { value: (u, v) => fmtNum(v) }),
+    line('RX KB/s', '--c3', { scale: 'kb', width: 1, dash: [4, 2], value: (u, v) => fmtNum(v) })];
+  const wsOpts = baseOpts(170, wsSeries, [{ size: 50 }, { scale: 'kb', side: 1, size: 50, grid: { show: false } }]);
+  wsOpts.scales.kb = { auto: true };
+  charts.push(new uPlot(wsOpts, [[], [], [], []], $('#cWs')));
+
+  const scSeries = [line('Busy ms/s', '--c5', { value: (u, v) => fmtNum(v, 1) })];
+  charts.push(new uPlot(baseOpts(140, scSeries, [{ size: 50 }]), [[], []], $('#cScript')));
+}
+
+const nz = (a) => (a || []);
+function render() {
+  const d = state.data;
+  if (!d) return;
+  const [cMem, cCpu, cLat, cWs, cSc] = charts;
+
+  // memory: cumulative stack
+  const m = d.mem;
+  memRaw = MEM_KEYS.map(([k]) => nz(m[k]));
+  const n = m.t.length;
+  const cum = [];
+  let acc = new Array(n).fill(0);
+  for (const raw of memRaw) {
+    acc = acc.map((v, i) => v + (raw[i] || 0));
+    cum.push(acc.map((v, i) => (raw[i] === null || raw[i] === undefined) && m.total[i] === null ? null : v));
+  }
+  cMem.setData([m.t, ...cum, nz(m.total), m.total_max || new Array(n).fill(null)], false);
+  cMem.setSeries(MEM_KEYS.length + 2, { show: !!m.total_max });
+
+  const c = d.cpu;
+  const threads = d.threads || [];
+  const thData = THREAD_COLORS.map((_, i) => i < threads.length ? nz(c['th' + i]) : new Array(c.t.length).fill(null));
+  cCpu.setData([c.t, nz(c.usage), ...thData], false);
+  THREAD_COLORS.forEach((_, i) => {
+    const lbl = cCpu.root.querySelectorAll('.u-legend .u-series')[i + 2];
+    if (lbl) {
+      const name = threads[i] || '';
+      $('.u-label', lbl).textContent = name;
+      lbl.style.display = name ? '' : 'none';
+    }
+  });
+
+  cLat.setData([d.lat.t, nz(d.lat.ms), d.lat.ms_max || new Array(d.lat.t.length).fill(null)], false);
+  cLat.setSeries(2, { show: !!d.lat.ms_max });
+
+  const w = d.wsr;
+  cWs.setData([w.t, nz(w.rx_n), nz(w.tx_n), nz(w.rx_b).map((v) => v === null ? null : v / 1000)], false);
+
+  const hasScript = d.script.t.length > 0;
+  $('#scriptBox').classList.toggle('hidden', !hasScript);
+  if (hasScript) cSc.setData([d.script.t, nz(d.script.busy_ms)], false);
+
+  applyX(d.range[0], d.range[1]);
+  renderStats();
+  renderEvents();
+}
+
+function renderStats() {
+  const d = state.data;
+  const maxOf = (a) => a.reduce((m, v) => (v !== null && v > m ? v : m), -Infinity);
+  const avgOf = (a) => { let s = 0, k = 0; for (const v of a) if (v !== null && v !== undefined) { s += v; k++; } return k ? s / k : NaN; };
+  const last = (a) => { for (let i = a.length - 1; i >= 0; i--) if (a[i] !== null) return a[i]; return NaN; };
+  const tot = d.mem.total_max || d.mem.total;
+  const gcs = d.events.filter((e) => e.k === 'gc');
+  const gcFull = gcs.filter((e) => e.type === 'full').length;
+  const gcTime = gcs.reduce((s, e) => s + (e.dur_ms || 0), 0);
+  const errs = d.events.filter((e) => e.k === 'console' && e.level === 'error').length;
+  const stalls = d.events.filter((e) => e.k === 'stall').length;
+  const items = [
+    ['Range', fmtDur(d.range[1] - d.range[0])],
+    ['Memory now', fmtBytes(last(d.mem.total))],
+    ['Memory peak', fmtBytes(maxOf(tot))],
+    ['JS heap peak', fmtBytes(maxOf(d.mem.js))],
+    ['CPU avg / max', `${fmtNum(avgOf(d.cpu.usage), 0)} / ${fmtNum(maxOf(d.cpu.usage_max || d.cpu.usage), 0)}%`],
+    ['Latency max', fmtNum(maxOf(d.lat.ms_max || d.lat.ms), 1) + ' ms'],
+    ['GCs (full)', `${gcs.length} (${gcFull}) · ${fmtNum(gcTime, 0)} ms`],
+    ['WS RX avg', fmtNum(avgOf(d.wsr.rx_n), 1) + ' fr/s'],
+    ['Errors / stalls', `${errs} / ${stalls}`],
+  ];
+  $('#stats').replaceChildren(...items.map(([k, v]) => el('div', { class: 'stat' }, el('div', { class: 'k' }, k), el('div', { class: 'v' }, v))));
+}
+
+function evDetail(e) {
+  switch (e.k) {
+    case 'gc': return `${e.type} collection, ${fmtNum(e.dur_ms, 2)} ms`;
+    case 'pressure': return `memory pressure (${e.severity})`;
+    case 'console': return `[${e.level}] ${e.text || ''}` + (e.url ? ` — ${e.url}${e.line ? ':' + e.line : ''}` : '') + (e.repeat ? ` ×${e.repeat}` : '');
+    case 'ws_open': return `opened ${e.url || e.req}`;
+    case 'ws_close': return `closed ${e.url || e.req}`;
+    case 'ws_err': return `error ${e.err || ''} (${e.req})`;
+    case 'ws_hs': return `handshake ${e.status} (${e.req})`;
+    case 'net':
+      if (e.ph === 'start') return `${e.method || ''} ${e.url || ''}`;
+      if (e.ph === 'resp') return `response ${e.status} ${e.mime || ''} (${e.req})`;
+      if (e.ph === 'done') return `finished ${e.size !== undefined ? fmtBytes(e.size) : ''} (${e.req})`;
+      return `failed: ${e.err || ''}${e.canceled ? ' (canceled)' : ''} (${e.req})`;
+    case 'nav': return `navigation: page target ${e.from} → ${e.to} (new web process)`;
+    case 'note': return e.msg;
+    case 'stall': return `main thread not responding for ${fmtNum(e.after_s, 0)} s`;
+    case 'stall_end': return `main thread responsive again (ping took ${fmtNum(e.ms / 1000, 1)} s)`;
+    case 'heap': return `heap snapshot: ${e.nodes ?? '?'} objects, ${fmtBytes(e.size)}; top: ` +
+      (e.top || []).slice(0, 5).map((c) => `${c.c} ${fmtBytes(c.s)} (${c.n})`).join(', ') + ` — ${e.file}`;
+    case 'info': return `target renamed: ${e.name} ${e.url}`;
+    case 'end': return `session ended: ${e.reason}`;
+    default: return JSON.stringify(e);
+  }
+}
+
+function renderEvents() {
+  const d = state.data;
+  const kinds = [...new Set(d.events.map((e) => e.k))].sort();
+  const box = $('#evKinds');
+  box.replaceChildren(...kinds.map((k) => el('label', {},
+    el('input', { type: 'checkbox', checked: !state.hiddenKinds.has(k), onchange: (ev) => {
+      if (ev.target.checked) state.hiddenKinds.delete(k); else state.hiddenKinds.add(k);
+      renderEvents();
+      for (const u of charts) u.redraw(false, false);
+    } }), k)));
+  const rows = d.events.filter((e) => !state.hiddenKinds.has(e.k));
+  const shown = rows.slice(-2000).reverse();
+  $('#evCount').textContent = `(${rows.length}${d.events_truncated ? '+, truncated' : ''}${rows.length > shown.length ? `, newest ${shown.length} shown` : ''})`;
+  const colorFor = { gc: '--ev-gc', pressure: '--ev-pressure', stall: '--ev-stall', nav: '--ev-nav', heap: '--ev-heap', console: '--ev-error' };
+  $('#evBody').replaceChildren(...shown.map((e) => el('tr', { onclick: () => setView(e.t - 30, e.t + 30), title: 'Zoom to ±30 s' },
+    el('td', {}, fmtClock(e.t, true)),
+    el('td', {}, el('span', { class: 'kind', style: colorFor[e.k] && (e.k !== 'console' || e.level === 'error') ? `color: var(${colorFor[e.k]})` : null }, e.k)),
+    el('td', {}, evDetail(e)))));
+}
+
+/* ---------- wiring ---------- */
+function setupControls() {
+  for (const b of document.querySelectorAll('#spans button')) {
+    b.onclick = () => {
+      state.span = Number(b.dataset.span);
+      state.view = null;
+      markSpan();
+      fetchSeries();
+    };
+  }
+  $('#follow').onchange = (ev) => {
+    state.follow = ev.target.checked;
+    if (state.follow) {
+      state.view = null;
+      if (!state.span) state.span = 0;
+      markSpan();
+    }
+    fetchSeries();
+  };
+  const zoom = (f) => {
+    if (!state.data) return;
+    const [a, b] = state.data.range, mid = (a + b) / 2, half = (b - a) / 2 * f;
+    setView(mid - half, mid + half);
+  };
+  const pan = (f) => {
+    if (!state.data) return;
+    const [a, b] = state.data.range, w = (b - a) * f;
+    setView(a + w, b + w);
+  };
+  $('#zoomIn').onclick = () => zoom(0.5);
+  $('#zoomOut').onclick = () => zoom(2);
+  $('#panL').onclick = () => pan(-0.5);
+  $('#panR').onclick = () => pan(0.5);
+  $('#gcBtn').onclick = () => { const s = currentEntry(); if (s) wsSend({ cmd: 'gc', device: s.device, session: s.id }); };
+  $('#snapBtn').onclick = () => {
+    const s = currentEntry();
+    if (s && confirm('Take a heap snapshot? This pauses the page briefly and can use a lot of memory on the device.'))
+      wsSend({ cmd: 'heap-snapshot', device: s.device, session: s.id });
+  };
+  $('#pauseAll').onclick = () => wsSend({ cmd: 'pause-all' });
+  $('#resumeAll').onclick = () => wsSend({ cmd: 'resume-all' });
+  $('#sessFilter').onchange = renderSessions;
+
+  const ro = new ResizeObserver(() => {
+    const w = Math.max(300, $('#cMem').clientWidth);
+    for (const u of charts) if (Math.abs(u.width - w) > 2) u.setSize({ width: w, height: u.height });
+  });
+  ro.observe($('.charts'));
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (charts.length) { buildCharts(); render(); } });
+  setInterval(() => { if (state.sessions.some((s) => s.live)) renderSessions(); }, 5000);
+}
+
+setupAddForm();
+setupControls();
+connectWs();
