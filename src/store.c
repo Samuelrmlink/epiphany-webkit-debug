@@ -423,11 +423,116 @@ static gint cmp_thread(gconstpointer a, gconstpointer b)
     return (y->avg > x->avg) - (y->avg < x->avg);
 }
 
-char *store_series(const char *id, double from, double to, double last, int points, GError **error)
+static char *series_json(Cache *c, const char *id, double from, double to, double last, int points,
+                         const char *const *threads);
+
+char *store_series(const char *id, double from, double to, double last, int points,
+                   const char *const *threads, GError **error)
 {
     Cache *c = cache_get(id, error);
     if (!c)
         return NULL;
+    return series_json(c, id, from, to, last, points, threads);
+}
+
+/* ---- asynchronous loading ------------------------------------------------ */
+
+typedef struct {
+    double from, to;
+    int points;
+    char **threads;
+    StoreSeriesCb cb;
+    gpointer ud;
+} Waiter;
+
+static GHashTable *loading;  /* id -> GPtrArray<Waiter*> : sessions being parsed in a thread */
+
+static void waiter_free(Waiter *w)
+{
+    g_strfreev(w->threads);
+    g_free(w);
+}
+
+static void load_in_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancel)
+{
+    GError *err = NULL;
+    if (cache_update(data, &err))
+        g_task_return_boolean(task, TRUE);
+    else
+        g_task_return_error(task, err);
+}
+
+static void load_done(GObject *src, GAsyncResult *res, gpointer ud)
+{
+    Cache *c = ud;
+    g_autofree char *id = g_strdup(c->id);
+    g_autoptr(GError) err = NULL;
+    gboolean ok = g_task_propagate_boolean(G_TASK(res), &err);
+    GPtrArray *waiters = NULL;
+    gpointer key = NULL;
+    if (loading && g_hash_table_steal_extended(loading, id, &key, (gpointer *)&waiters))
+        g_free(key);
+    if (ok && caches && !g_hash_table_contains(caches, id)) {
+        g_hash_table_insert(caches, c->id, c);
+        cache_trim(c);
+    } else {
+        cache_free(c);  /* failed, shutting down, or loaded synchronously meanwhile */
+    }
+    for (guint i = 0; waiters && i < waiters->len; i++) {
+        Waiter *w = waiters->pdata[i];
+        if (!ok || !caches) {
+            w->cb(NULL, err ? err->message : "shutting down", w->ud);
+            continue;
+        }
+        g_autoptr(GError) e2 = NULL;
+        char *json = store_series(id, w->from, w->to, NAN, w->points, (const char *const *)w->threads, &e2);
+        w->cb(json, json ? NULL : e2->message, w->ud);
+    }
+    if (waiters)
+        g_ptr_array_unref(waiters);
+}
+
+void store_series_async(const char *id, double from, double to, int points, const char *const *threads,
+                        StoreSeriesCb cb, gpointer user_data)
+{
+    if (caches && g_hash_table_contains(caches, id)) {
+        g_autoptr(GError) err = NULL;
+        char *json = store_series(id, from, to, NAN, points, threads, &err);
+        cb(json, json ? NULL : err->message, user_data);
+        return;
+    }
+    Waiter *w = g_new0(Waiter, 1);
+    w->from = from;
+    w->to = to;
+    w->points = points;
+    w->threads = g_strdupv((char **)threads);
+    w->cb = cb;
+    w->ud = user_data;
+    GPtrArray *waiters = g_hash_table_lookup(loading, id);
+    if (waiters) {
+        g_ptr_array_add(waiters, w);
+        return;
+    }
+    g_autofree char *path = sessions_path_for_id(id);
+    if (!path) {
+        cb(NULL, "unknown session", user_data);
+        waiter_free(w);
+        return;
+    }
+    waiters = g_ptr_array_new_with_free_func((GDestroyNotify)waiter_free);
+    g_ptr_array_add(waiters, w);
+    g_hash_table_insert(loading, g_strdup(id), waiters);
+    Cache *c = cache_new(id, path);
+    c->used = g_get_monotonic_time();
+    GTask *task = g_task_new(NULL, NULL, load_done, c);
+    g_task_set_task_data(task, c, NULL);
+    g_task_run_in_thread(task, load_in_thread);
+    g_object_unref(task);
+}
+
+static char *series_json(Cache *c, const char *id, double from, double to, double last, int points,
+                         const char *const *threads)
+{
     if (last > 0 && !isfinite(from) && isfinite(c->tmax)) {
         /* a fixed-width window: when there is less data than that, the left part stays empty
          * rather than the data being stretched across the chart */
@@ -464,13 +569,18 @@ char *store_series(const char *id, double from, double to, double last, int poin
     ds |= emit_series(s, "mem", c->mem.t, mem, M_N, from, to, points);
     g_string_append_c(s, ',');
 
-    /* top threads by average usage within range */
+    /* thread columns: the requested ones (so chunks of one view line up), else the busiest
+     * by average usage within range */
     guint lo = lower_bound(c->cpu.t, from), hi = lower_bound(c->cpu.t, to);
     GArray *tavg = g_array_new(FALSE, FALSE, sizeof(ThreadAvg));
     GHashTableIter hi_it;
     gpointer k, v;
     g_hash_table_iter_init(&hi_it, c->threads);
-    while (g_hash_table_iter_next(&hi_it, &k, &v)) {
+    for (const char *const *tn = threads; tn && *tn && tavg->len < TOP_THREADS; tn++) {
+        ThreadAvg ta = { (char *)*tn, 0 };
+        g_array_append_val(tavg, ta);
+    }
+    while (!threads && g_hash_table_iter_next(&hi_it, &k, &v)) {
         double sum = 0;
         for (guint i = lo; i < hi; i++) {
             double x = at(v, i);
@@ -481,7 +591,8 @@ char *store_series(const char *id, double from, double to, double last, int poin
         if (ta.avg > 0)
             g_array_append_val(tavg, ta);
     }
-    g_array_sort(tavg, cmp_thread);
+    if (!threads)
+        g_array_sort(tavg, cmp_thread);
     int nth = MIN((int)tavg->len, TOP_THREADS);
     Col *cpu = g_new0(Col, 1 + nth);
     cpu[0] = (Col){ "usage", c->cpu.v[0], 2, TRUE };
@@ -576,9 +687,11 @@ void store_forget(const char *id)
 void store_init(void)
 {
     caches = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)cache_free);
+    loading = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
 }
 
 void store_shutdown(void)
 {
     g_clear_pointer(&caches, g_hash_table_unref);
+    g_clear_pointer(&loading, g_hash_table_unref);
 }

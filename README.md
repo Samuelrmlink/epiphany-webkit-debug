@@ -158,13 +158,21 @@ attached"*, and epiphany-webkit-debug keeps retrying with backoff.
   latency, WebSocket rates, and JS busy time. Cursors and zoom are synchronized across all
   charts. Vertical markers show full GCs, memory pressure, console errors, stalls,
   navigations, heap snapshots and WebSocket open/close.
-  * Drag to zoom, mouse wheel to zoom around the cursor, double-click to show the whole session.
-  * ◀ ▶ pan; 5m/15m/1h/All set the window from the end of the session.
+  * Drag to zoom, **Ctrl** + wheel to zoom around the cursor, **Shift** + wheel to pan (a plain
+    wheel scrolls the page), double-click to show the whole session.
+  * ◀ ▶ pan; 5m/15m/1h show a fixed window ending at the newest data (empty on the left if the
+    session is shorter); All fits the whole session and compresses as data arrives.
   * *Follow live* keeps the newest data in view. If the session ends and a new one starts on
     the same device (crash, reconnect), the view switches to the new one automatically.
-  * Long ranges are downsampled on the server into per-pixel buckets (average, plus min/max
-    for total memory, CPU and latency). Zooming in fetches the full-resolution samples, so
-    past sessions zoom just as well as live ones.
+  * New records are pushed to the browser the moment they are written. Older data is
+    **backfilled** in the background: fetched newest first in small chunks, one at a time and
+    limited to about 256 KB/s, so the live stream is never stuck behind a large transfer.
+    Ranges still loading are **shaded amber and hatched** ("loading history"), and a badge
+    next to *Follow live* shows the progress. Opening a session the daemon has not loaded yet
+    no longer blocks it: the file is parsed in a background thread.
+  * History is downsampled on the server to the view's resolution (average, plus min/max for
+    total memory, CPU and latency). Zooming in fetches finer chunks for the new range while
+    the coarse data stays visible underneath, so past sessions zoom just as well as live ones.
 * **Events in view**: a table of the events in the visible range, filterable by kind. Click a
   row to zoom to ±30 s around it.
 * **GC** and **Heap snapshot** buttons. Snapshots are saved in `<data-dir>/snapshots/`; you can
@@ -216,7 +224,7 @@ private resident memory; `jit` and `page` are always 0 there.
 | `GET /api/sessions?device=` | session index |
 | `GET /api/sessions/ID/series?from=&to=&last=&points=` | downsampled series and events for a range |
 | `GET /api/sessions/ID/raw` | the NDJSON file |
-| `WS /ws` | server pushes `status`, `session` (start/end), `tick` (session has new data) and `rec` (every live record). Client sends `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?}`, `{cmd:"pause-all"\|"resume-all"}` |
+| `WS /ws` | server pushes `status`, `session` (start/end) and `tick` (session has new data) to every client. Client sends `{cmd:"subscribe",session}` → `{type:"subscribed",live,start,last}`, after which every record of that session arrives as `{type:"rec",rec}` as it is written; `{cmd:"history",session,from,to,points,threads?,req}` → `{type:"history",req,data}` (same shape as `/series`) for anything up to `last`. Also `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?,minutes?}`, `{cmd:"pause-all"\|"resume-all"}` |
 
 ## How it works
 

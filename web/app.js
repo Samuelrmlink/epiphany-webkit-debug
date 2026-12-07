@@ -88,6 +88,7 @@ function connectWs() {
     wsDelay = 1000;
     setBadge($('#conn'), 'online', 'good');
     loadSessions();
+    if (state.sel) selectData(state.sel);  // resubscribe; history is refetched
   };
   ws.onclose = () => {
     setBadge($('#conn'), 'offline – reconnecting', 'bad');
@@ -97,6 +98,7 @@ function connectWs() {
   ws.onmessage = (ev) => {
     let m;
     try { m = JSON.parse(ev.data); } catch (e) { return; }
+    m._bytes = ev.data.length;
     onWsMessage(m);
   };
 }
@@ -124,12 +126,18 @@ function onWsMessage(m) {
       break;
     }
     case 'tick':
-      if (state.sel && state.follow && (m.sessions || []).includes(state.sel)) fetchSeries();
+      break;
+    case 'subscribed':
+      onSubscribed(m);
+      break;
+    case 'history':
+      onHistory(m);
       break;
     case 'ack':
       if (!m.ok) toast('Error: ' + m.error);
       break;
     case 'rec':
+      if (ds && ds.ready && m.session === ds.id && m.rec) { tailAppend(m.rec); scheduleRender(); }
       if (m.rec && m.rec.k === 'heap' && m.session === state.sel)
         toast(`Heap snapshot: ${m.rec.nodes ?? '?'} objects, ${fmtBytes(m.rec.size)} (saved ${m.rec.file})`);
       break;
@@ -267,7 +275,6 @@ function selectSession(id, opts = {}) {
   const entry = state.sessions.find((s) => s.id === id);
   state.sel = id;
   state.view = null;
-  state.data = null;
   if (!opts.keepFollow) {
     state.follow = !!(opts.follow ?? (entry && entry.live));
     state.span = state.follow ? (state.span || 900) : 0;
@@ -279,7 +286,7 @@ function selectSession(id, opts = {}) {
   if (!charts.length) buildCharts();
   renderHeader();
   renderSessions();
-  fetchSeries();
+  selectData(id);
 }
 
 function renderHeader() {
@@ -297,39 +304,258 @@ function markSpan() {
     b.classList.toggle('on', !state.view && Number(b.dataset.span) === state.span);
 }
 
-/* ---------- data fetch ---------- */
-async function fetchSeries() {
-  if (!state.sel) return;
-  if (state.fetching) { state.refetch = true; return; }
-  state.fetching = true;
-  const id = state.sel;
-  const width = Math.max(300, $('#cMem').clientWidth || 1000);
-  const q = new URLSearchParams({ points: String(Math.round(width * 1.2)) });
-  try {
-    // Resolve "last N seconds" against the session's own clock (via its full range).
-    if (state.view) { q.set('from', state.view.from); q.set('to', state.view.to); }
-    else if (state.span > 0) {
-      const probe = state.data && state.data.id === id ? state.data.full : null;
-      if (probe && !state.follow) { q.set('from', probe[1] - state.span); q.set('to', probe[1]); }
-      else q.set('last', state.span);
-    }
-    const d = await api(`/api/sessions/${encodeURIComponent(id)}/series?` + q);
-    if (state.sel === id) {
-      state.data = d;
-      render();
-    }
-  } catch (e) {
-    toast('Loading series failed: ' + e.message);
-  } finally {
-    state.fetching = false;
-    if (state.refetch) { state.refetch = false; fetchSeries(); }
+/* ---------- data: live stream + throttled history backfill ---------- */
+// The selected session is subscribed over /ws. Records written after the subscription arrive
+// live and go into `tail`; everything older is fetched as history chunks, newest first, one at
+// a time and paced to BF.bps so live records never queue behind a big transfer. Chunks
+// are downsampled to a resolution that matches the view. Ranges not loaded yet are shaded.
+const BF = { buckets: 300,             // buckets per history request
+             bps: 256 * 1024 };         // history bytes per second, at most
+const TAIL_MAX = 4000, TAIL_KEEP = 2000;  // live points kept raw; older ones are refetched as history
+const SER = {
+  mem: ['js', 'jit', 'images', 'layers', 'page', 'other', 'total'],
+  cpu: ['usage', 'th0', 'th1', 'th2', 'th3', 'th4', 'th5'],
+  lat: ['ms'],
+  wsr: ['rx_n', 'rx_b', 'tx_n', 'tx_b'],
+  script: ['busy_ms'],
+};
+const MINMAX = { mem: 'total', cpu: 'usage', lat: 'ms', script: 'busy_ms' };
+const SER_KEYS = (name) => [...SER[name], ...(MINMAX[name] ? [MINMAX[name] + '_min', MINMAX[name] + '_max'] : [])];
+
+let ds = null;  // data state of the selected session
+
+function emptyPiece(from = -Infinity, to = Infinity) {
+  const p = { from, to, events: [], downsampled: false };
+  for (const name of Object.keys(SER)) {
+    p[name] = { t: [] };
+    for (const k of SER_KEYS(name)) p[name][k] = [];
   }
+  return p;
 }
 
-let fetchTimer;
-function fetchSoon() {
-  clearTimeout(fetchTimer);
-  fetchTimer = setTimeout(fetchSeries, 150);
+// A server history response -> piece clipped to [from, to), with uniform columns.
+function toPiece(d, from, to) {
+  const p = emptyPiece(from, to);
+  p.downsampled = !!d.downsampled;
+  // map the server's thread columns onto ds.threads
+  const thMap = (d.threads || []).map((n) => ds.threads.indexOf(n));
+  for (const name of Object.keys(SER)) {
+    const src = d[name];
+    if (!src) continue;
+    const mm = MINMAX[name];
+    for (let i = 0; i < src.t.length; i++) {
+      const t = src.t[i];
+      if (t < from || t >= to) continue;
+      p[name].t.push(t);
+      for (const k of SER[name]) {
+        if (k.startsWith('th')) continue;
+        p[name][k].push(src[k] ? src[k][i] : null);
+      }
+      if (name === 'cpu') {
+        const row = [null, null, null, null, null, null];
+        thMap.forEach((j, si) => { if (j >= 0 && j < 6 && src['th' + si]) row[j] = src['th' + si][i]; });
+        row.forEach((v, j) => p.cpu['th' + j].push(v));
+      }
+      if (mm) {
+        const v = src[mm] ? src[mm][i] : null;
+        p[name][mm + '_min'].push(src[mm + '_min'] ? src[mm + '_min'][i] : v);
+        p[name][mm + '_max'].push(src[mm + '_max'] ? src[mm + '_max'][i] : v);
+      }
+    }
+  }
+  p.events = (d.events || []).filter((e) => e.t >= from && e.t < to);
+  return p;
+}
+
+function tailAppend(rec) {
+  const p = ds.tail, t = rec.t;
+  const push = (name, vals) => {
+    p[name].t.push(t);
+    for (const k of SER_KEYS(name)) p[name][k].push(vals[k] ?? null);
+  };
+  switch (rec.k) {
+    case 'mem': push('mem', { ...rec, total_min: rec.total, total_max: rec.total }); break;
+    case 'cpu': {
+      const th = rec.threads || [];
+      if (!ds.threads) ds.threads = [...th].sort((a, b) => b.u - a.u).slice(0, 6).map((x) => x.n);
+      const v = { usage: rec.usage, usage_min: rec.usage, usage_max: rec.usage };
+      for (const x of th) { const j = ds.threads.indexOf(x.n); if (j >= 0) v['th' + j] = (v['th' + j] || 0) + x.u; }
+      push('cpu', v);
+      break;
+    }
+    case 'lat': push('lat', { ms: rec.ms, ms_min: rec.ms, ms_max: rec.ms }); break;
+    case 'wsr': push('wsr', rec); break;
+    case 'script': push('script', { busy_ms: rec.busy_ms, busy_ms_min: rec.busy_ms, busy_ms_max: rec.busy_ms }); break;
+    case 'ws': break;  // per-frame records are not charted
+    default: p.events.push(rec);
+  }
+  if (t > ds.last) ds.last = t;
+  if (rec.k === 'end') ds.live = false;
+  if (p.mem.t.length > TAIL_MAX) trimTail();
+}
+
+// Keep the live tail bounded: drop its oldest points and move the history boundary forward;
+// the dropped range is refetched from the server like any other history.
+function trimTail() {
+  const p = ds.tail, nb = p.mem.t[p.mem.t.length - TAIL_KEEP];
+  for (const name of Object.keys(SER)) {
+    const s = p[name];
+    let i = 0;
+    while (i < s.t.length && s.t[i] < nb) i++;
+    for (const k of Object.keys(s)) s[k] = s[k].slice(i);
+  }
+  p.events = p.events.filter((e) => e.t >= nb);
+  const ob = ds.boundary;
+  ds.boundary = nb;
+  const g = ds.gen;
+  if (g && g.hi >= ob) { g.todo.unshift([ob, nb]); g.hi = nb; g.total += nb - ob; pump(); }
+}
+
+function selectData(id) {
+  if (ds && ds.gen) clearTimeout(ds.gen.timer);
+  ds = { id, ready: false, live: false, start: NaN, last: NaN, boundary: NaN, threads: null, gen: null,
+         prev: null, tail: emptyPiece(), subReq: 0 };
+  state.data = null;
+  subscribe();
+}
+
+function subscribe() {
+  if (!ds || !ws || ws.readyState !== 1) return;  // (re)sent from ws.onopen
+  ds.subReq = ++reqSeq;
+  ws.send(JSON.stringify({ cmd: 'subscribe', session: ds.id, req: ds.subReq }));
+}
+
+function onSubscribed(m) {
+  if (!ds || m.session !== ds.id || m.req !== ds.subReq) return;
+  if (m.error) { toast(`Session ${m.session}: ${m.error}`); return; }
+  Object.assign(ds, { ready: true, live: m.live, start: m.start, last: Math.max(m.last, ds.last || -Infinity),
+                      boundary: m.last + 5e-4 });
+  planView();
+  scheduleRender();
+}
+
+function viewWindow() {
+  if (state.view) return [state.view.from, state.view.to];
+  const end = ds.last;
+  return state.span > 0 ? [end - state.span, end] : [ds.start, end];
+}
+
+// Make sure the history behind the current view is (being) loaded at a fitting resolution.
+function planView() {
+  if (!ds || !ds.ready) return;
+  const [a, b] = viewWindow();
+  const px = Math.max(300, ($('#cMem').clientWidth || 1000) - 140);
+  const res = Math.pow(2, Math.ceil(Math.log2(Math.max((b - a) / px, 1 / 16))));
+  const lo = Math.max(a, ds.start), hi = Math.min(b, ds.boundary);
+  let g = ds.gen;
+  if (!g || g.res !== res) {
+    if (g) {
+      // keep what is loaded (at the old resolution) on screen until the new chunks replace it,
+      // but only around the view so repeated zooming can't accumulate data without bound
+      clearTimeout(g.timer);
+      const w = b - a;
+      ds.prev = composePieces(a - w, Math.min(b + w, ds.boundary), true);
+    }
+    g = ds.gen = { res, lo: hi, hi, todo: [], chunks: [], inflight: null, timer: 0, total: 0 };
+  }
+  if (hi > g.hi) { g.todo.unshift([g.hi, hi]); g.total += hi - g.hi; g.hi = hi; }
+  if (lo < g.lo) { g.todo.push([lo, g.lo]); g.total += g.lo - lo; g.lo = lo; }
+  pump();
+}
+
+function pump() {
+  const g = ds && ds.gen;
+  if (!g || g.inflight || g.timer || !ws || ws.readyState !== 1) return;
+  while (g.todo.length && g.todo[0][1] - g.todo[0][0] < 1e-6) g.todo.shift();
+  const iv = g.todo[0];
+  if (!iv) { scheduleRender(); return; }
+  const to = iv[1];
+  const from = Math.max(iv[0], Math.floor((to - BF.buckets * g.res) / g.res) * g.res);
+  g.inflight = { from, to, req: ++reqSeq };
+  ws.send(JSON.stringify({ cmd: 'history', session: ds.id, from, to, req: g.inflight.req,
+    points: Math.max(1, Math.round((to - from) / g.res)), threads: ds.threads || undefined }));
+}
+
+function onHistory(m) {
+  const g = ds && ds.gen;
+  if (!g || !g.inflight || m.req !== g.inflight.req || m.session !== ds.id) return;  // stale
+  const { from, to } = g.inflight;
+  g.inflight = null;
+  if (m.error) { toast('Loading history failed: ' + m.error); g.todo = []; scheduleRender(); return; }
+  if (!ds.threads) ds.threads = m.data.threads || [];
+  g.chunks.push(toPiece(m.data, from, to));
+  const iv = g.todo[0];
+  if (iv) iv[1] = Math.min(iv[1], from);
+  scheduleRender();
+  // pace the backfill: at most BACKFILL_BPS, and always leave room for live records
+  g.timer = setTimeout(() => { g.timer = 0; pump(); }, Math.max(40, 1000 * m._bytes / BF.bps));
+}
+
+function pendingRanges() {
+  if (!ds) return [];
+  if (!ds.ready) return state.data ? [state.data.range] : [];
+  const g = ds.gen;
+  return g ? g.todo.filter((iv) => iv[1] - iv[0] > 1e-6) : [];
+}
+
+function backfillProgress() {
+  const g = ds && ds.gen;
+  if (!g || !g.total) return 1;
+  const left = g.todo.reduce((s, iv) => s + Math.max(0, iv[1] - iv[0]), 0);
+  return Math.max(0, Math.min(1, 1 - left / g.total));
+}
+
+// Merge the pieces covering [a, b): previous-resolution data where the current generation has
+// nothing yet, the current generation's chunks, then the live tail.
+function composePieces(a, b, histOnly = false) {
+  const g = ds.gen;
+  const covered = (t) => g && g.chunks.some((c) => t >= c.from && t < c.to);
+  const parts = [];
+  if (ds.prev) parts.push([ds.prev, (t) => t < ds.boundary && !covered(t)]);
+  if (g) for (const c of g.chunks) parts.push([c, () => true]);
+  if (!histOnly) parts.push([ds.tail, (t) => t >= ds.boundary]);
+  const out = emptyPiece(a, b);
+  for (const name of Object.keys(SER)) {
+    const keys = SER_KEYS(name);
+    const rows = [];
+    for (const [p, ok] of parts) {
+      const s = p[name];
+      for (let i = 0; i < s.t.length; i++) {
+        const t = s.t[i];
+        if (t < a || t >= b || !ok(t)) continue;
+        rows.push([t, ...keys.map((k) => s[k][i])]);
+      }
+    }
+    rows.sort((x, y) => x[0] - y[0]);
+    out[name].t = rows.map((r) => r[0]);
+    keys.forEach((k, j) => { out[name][k] = rows.map((r) => r[j + 1]); });
+  }
+  for (const [p, ok] of parts) for (const e of p.events) if (e.t >= a && e.t < b && ok(e.t)) out.events.push(e);
+  out.events.sort((x, y) => x.t - y.t);
+  out.downsampled = parts.some(([p]) => p.downsampled);
+  return out;
+}
+
+function compose() {
+  const [a, b] = viewWindow();
+  const g = ds.gen, pad = (g ? g.res : 1) * 2;
+  const p = composePieces(a - pad, b + pad);
+  if (p.events.length > 5000) p.events = p.events.slice(-5000);
+  const mm = (name) => { if (!p.downsampled) { delete p[name][MINMAX[name] + '_min']; delete p[name][MINMAX[name] + '_max']; } };
+  ['mem', 'cpu', 'lat', 'script'].forEach(mm);
+  return { ...p, id: ds.id, live: ds.live, range: [a, b], full: [ds.start, ds.last], threads: ds.threads || [] };
+}
+
+let renderTimer = 0;
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = 0;
+    if (!ds || !ds.ready) return;
+    planView();  // follow-live windows move; "All" may need a coarser resolution
+    state.data = compose();
+    render();
+  }, 200);
 }
 
 /* ---------- charts ---------- */
@@ -366,7 +592,8 @@ function setView(from, to) {
   $('#follow').checked = false;
   markSpan();
   if (state.view) applyX(state.view.from, state.view.to);
-  fetchSoon();
+  planView();
+  scheduleRender();
 }
 
 function applyX(min, max) {
@@ -432,6 +659,60 @@ function showWheelHint(u) {
   wheelHintTimer = setTimeout(() => h.classList.remove('show'), 1200);
 }
 
+// Shades the time ranges whose history is still being backfilled (beneath the series), and
+// labels the largest one on the memory chart.
+function backfillPlugin(label) {
+  const ranges = (u) => {
+    const out = [];
+    for (const [a, b] of pendingRanges()) {
+      const x0 = Math.max(u.bbox.left, u.valToPos(a, 'x', true)), x1 = Math.min(u.bbox.left + u.bbox.width, u.valToPos(b, 'x', true));
+      if (x1 - x0 >= 1) out.push([x0, x1]);
+    }
+    return out;
+  };
+  return {
+    hooks: {
+      drawClear: (u) => {
+        const rs = ranges(u);
+        if (!rs.length) return;
+        const ctx = u.ctx, { top, height } = u.bbox;
+        ctx.save();
+        ctx.fillStyle = cssv('--backfill');
+        ctx.strokeStyle = cssv('--backfill-edge');
+        ctx.lineWidth = 1;
+        for (const [x0, x1] of rs) {
+          ctx.fillRect(x0, top, x1 - x0, height);
+          ctx.beginPath();  // diagonal hatching
+          ctx.rect(x0, top, x1 - x0, height);
+          ctx.clip();
+          ctx.globalAlpha = 0.35;
+          for (let x = x0 - height; x < x1; x += 14) { ctx.moveTo(x, top + height); ctx.lineTo(x + height, top); }
+          ctx.stroke();
+          ctx.restore();
+          ctx.save();
+          ctx.fillStyle = cssv('--backfill');
+          ctx.strokeStyle = cssv('--backfill-edge');
+        }
+        ctx.restore();
+      },
+      draw: (u) => {
+        if (!label) return;
+        const rs = ranges(u);
+        if (!rs.length) return;
+        const [x0, x1] = rs.reduce((m, r) => (r[1] - r[0] > m[1] - m[0] ? r : m));
+        if (x1 - x0 < 90) return;
+        const ctx = u.ctx;
+        ctx.save();
+        ctx.font = `${12 * devicePixelRatio}px system-ui, sans-serif`;
+        ctx.fillStyle = cssv('--warn');
+        ctx.textAlign = 'center';
+        ctx.fillText('loading history…', (x0 + x1) / 2, u.bbox.top + 18 * devicePixelRatio);
+        ctx.restore();
+      },
+    },
+  };
+}
+
 function wheelZoomPlugin() {
   return {
     hooks: {
@@ -465,7 +746,7 @@ function wheelZoomPlugin() {
   };
 }
 
-function baseOpts(height, series, axes) {
+function baseOpts(height, series, axes, isMem = false) {
   const axis = cssv('--axis'), grid = cssv('--grid');
   const ax = (o = {}) => ({ stroke: axis, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 }, ...o });
   // Identical left/right gutters on every chart keep the plot areas (and the synced
@@ -484,7 +765,7 @@ function baseOpts(height, series, axes) {
       bind: { dblclick: () => null },
     },
     legend: { live: true },
-    plugins: [markersPlugin(), wheelZoomPlugin()],
+    plugins: [backfillPlugin(isMem), markersPlugin(), wheelZoomPlugin()],
     hooks: {
       setSelect: [(u) => {
         if (u.select.width < 4) return;
@@ -512,7 +793,7 @@ function buildCharts() {
   }));
   memSeries.push(line('Total', '--text', { width: 1.5, value: (u, v) => fmtBytes(v) }));
   memSeries.push(line('Total (max in bucket)', '--text', { width: 1, dash: [3, 3], value: (u, v) => fmtBytes(v), show: true }));
-  const memOpts = baseOpts(260, memSeries, [bytesAxis]);
+  const memOpts = baseOpts(260, memSeries, [bytesAxis], true);
   memOpts.bands = MEM_KEYS.slice(1).map((_, i) => ({ series: [i + 2, i + 1] }));
   charts.push(new uPlot(memOpts, [[], ...memSeries.map(() => [])], $('#cMem')));
 
@@ -580,7 +861,24 @@ function render() {
   if (hasScript) cSc.setData([d.script.t, nz(d.script.busy_ms)], false);
 
   applyX(d.range[0], d.range[1]);
+  const pend = pendingRanges().length > 0, bf = $('#backfill');
+  bf.classList.toggle('hidden', !pend);
+  if (pend) bf.textContent = `loading history ${Math.floor(backfillProgress() * 100)}%`;
   renderStats();
+  renderEventsThrottled();
+}
+
+// The events table can hold thousands of rows: rebuild it only when its content changed, and
+// at most once a second while live data streams in.
+let evSig = '', evTimer = 0, evLast = 0;
+function renderEventsThrottled() {
+  const d = state.data, last = d.events.length ? d.events[d.events.length - 1] : null;
+  const sig = `${d.id}|${d.events.length}|${last ? last.t : ''}|${d.events.length ? d.events[0].t : ''}`;
+  if (sig === evSig) return;
+  const wait = 1000 - (Date.now() - evLast);
+  if (wait > 0) { if (!evTimer) evTimer = setTimeout(() => { evTimer = 0; if (state.data) renderEventsThrottled(); }, wait); return; }
+  evSig = sig;
+  evLast = Date.now();
   renderEvents();
 }
 
@@ -666,7 +964,8 @@ function setupControls() {
       state.span = Number(b.dataset.span);
       state.view = null;
       markSpan();
-      fetchSeries();
+      planView();
+      scheduleRender();
     };
   }
   $('#follow').onchange = (ev) => {
@@ -676,7 +975,8 @@ function setupControls() {
       if (!state.span) state.span = 0;
       markSpan();
     }
-    fetchSeries();
+    planView();
+    scheduleRender();
   };
   const zoom = (f) => {
     if (!state.data) return;

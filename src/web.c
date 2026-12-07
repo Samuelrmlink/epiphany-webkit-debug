@@ -6,7 +6,29 @@
 #include <string.h>
 
 static SoupServer *server;
-static GList *ws_clients;  /* SoupWebsocketConnection* */
+/* One per /ws connection. `sub` is the session whose records are streamed to it. Pending
+ * history replies hold a reference, so the struct outlives a closed connection briefly. */
+typedef struct {
+    SoupWebsocketConnection *conn;
+    char *sub;
+    int refs;
+} WsClient;
+static GList *ws_clients;  /* WsClient* */
+
+static WsClient *ws_client_ref(WsClient *wc)
+{
+    wc->refs++;
+    return wc;
+}
+
+static void ws_client_unref(WsClient *wc)
+{
+    if (--wc->refs > 0)
+        return;
+    g_object_unref(wc->conn);
+    g_free(wc->sub);
+    g_free(wc);
+}
 static guint status_id, status_periodic_id;
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -265,7 +287,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         g_autoptr(GError) err = NULL;
         char *json = store_series(id, query_num(query, "from", NAN), query_num(query, "to", NAN),
                                   query_num(query, "last", 0),
-                                  (int)query_num(query, "points", 1500), &err);
+                                  (int)query_num(query, "points", 1500), NULL, &err);
         if (!json)
             reply_error(msg, status_for_error(err), err->message);
         else
@@ -330,22 +352,116 @@ static void ws_send(SoupWebsocketConnection *c, const char *text)
 void web_broadcast(const char *json)
 {
     for (GList *l = ws_clients; l; l = l->next)
-        ws_send(l->data, json);
+        ws_send(((WsClient *)l->data)->conn, json);
 }
 
+/* Live records go only to the clients viewing that session, as soon as they are written. */
 void web_broadcast_record(const char *device, const char *session, const char *rec_json)
 {
-    if (!ws_clients)
-        return;
-    GString *s = g_string_new("{\"type\":\"rec\",\"device\":");
-    json_escape_append(s, device);
+    GString *s = NULL;
+    for (GList *l = ws_clients; l; l = l->next) {
+        WsClient *wc = l->data;
+        if (g_strcmp0(wc->sub, session))
+            continue;
+        if (!s) {
+            s = g_string_new("{\"type\":\"rec\",\"device\":");
+            json_escape_append(s, device);
+            g_string_append(s, ",\"session\":");
+            json_escape_append(s, session);
+            g_string_append(s, ",\"rec\":");
+            g_string_append(s, rec_json);
+            g_string_append_c(s, '}');
+        }
+        ws_send(wc->conn, s->str);
+    }
+    if (s)
+        g_string_free(s, TRUE);
+}
+
+typedef struct {
+    WsClient *wc;
+    char *req;  /* request id, JSON-encoded */
+    char *session;
+} HistReq;
+
+static void on_history_ready(char *json, const char *error, gpointer ud)
+{
+    HistReq *h = ud;
+    GString *s = g_string_new("{\"type\":\"history\",\"req\":");
+    g_string_append(s, h->req ? h->req : "null");
+    g_string_append(s, ",\"session\":");
+    json_escape_append(s, h->session);
+    if (json) {
+        g_string_append(s, ",\"data\":");
+        g_string_append(s, json);
+    } else {
+        g_string_append(s, ",\"error\":");
+        json_escape_append(s, error ? error : "failed");
+    }
+    g_string_append_c(s, '}');
+    ws_send(h->wc->conn, s->str);
+    g_string_free(s, TRUE);
+    g_free(json);
+    ws_client_unref(h->wc);
+    g_free(h->req);
+    g_free(h->session);
+    g_free(h);
+}
+
+/* {"cmd":"subscribe","session":ID|null}: stream that session's records to this client.
+ * The reply gives the newest record time already on disk ("last"); everything after it
+ * arrives as "rec" messages, everything up to it can be fetched with "history". */
+static void ws_subscribe(WsClient *wc, JsonNode *rid, const char *session)
+{
+    g_free(wc->sub);
+    wc->sub = g_strdup(session);
+    GString *s = g_string_new("{\"type\":\"subscribed\",\"req\":");
+    g_autofree char *r = rid ? json_node_to_compact(rid) : g_strdup("null");
+    g_string_append(s, r);
     g_string_append(s, ",\"session\":");
     json_escape_append(s, session);
-    g_string_append(s, ",\"rec\":");
-    g_string_append(s, rec_json);
+    double start = NAN, last = NAN;
+    gboolean live = FALSE;
+    if (session && !sessions_bounds(session, &start, &last, &live)) {
+        g_string_append(s, ",\"error\":\"unknown session\"");
+        g_clear_pointer(&wc->sub, g_free);
+    } else if (session) {
+        g_string_append_printf(s, ",\"live\":%s,\"start\":", live ? "true" : "false");
+        json_append_double(s, start, 3);
+        g_string_append(s, ",\"last\":");
+        json_append_double(s, last, 3);
+    }
     g_string_append_c(s, '}');
-    web_broadcast(s->str);
+    ws_send(wc->conn, s->str);
     g_string_free(s, TRUE);
+}
+
+/* {"cmd":"history","session":ID,"from":T,"to":T,"points":N,"threads":[..],"req":R} */
+static void ws_history(WsClient *wc, JsonNode *rid, JsonObject *o)
+{
+    const char *session = jobj_str(o, "session");
+    HistReq *h = g_new0(HistReq, 1);
+    h->wc = ws_client_ref(wc);
+    h->req = rid ? json_node_to_compact(rid) : NULL;
+    h->session = g_strdup(session);
+    if (!session) {
+        on_history_ready(NULL, "missing session", h);
+        return;
+    }
+    JsonArray *ta = jobj_arr(o, "threads");
+    g_autoptr(GPtrArray) threads = NULL;
+    if (ta) {
+        threads = g_ptr_array_new();
+        for (guint i = 0; i < json_array_get_length(ta); i++) {
+            const char *n = json_node_get_string(json_array_get_element(ta, i));
+            if (n)
+                g_ptr_array_add(threads, (gpointer)n);
+        }
+        g_ptr_array_add(threads, NULL);
+    }
+    store_series_async(session, jobj_num(o, "from", NAN), jobj_num(o, "to", NAN),
+                       (int)CLAMP(jobj_num(o, "points", 500), 20, 5000),
+                       threads ? (const char *const *)threads->pdata : NULL, on_history_ready, h);
 }
 
 static gboolean push_status(gpointer data)
@@ -390,6 +506,7 @@ static void ws_reply(SoupWebsocketConnection *c, JsonNode *req_id, gboolean ok, 
 
 static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message, gpointer ud)
 {
+    WsClient *wc = ud;
     if (type != SOUP_WEBSOCKET_DATA_TEXT)
         return;
     gsize len;
@@ -403,6 +520,14 @@ static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message
     const char *dev = jobj_str(o, "device");
     Device *d = devmgr_get(dev);
     g_autoptr(GError) err = NULL;
+    if (!g_strcmp0(cmd, "subscribe")) {
+        ws_subscribe(wc, rid, jobj_str(o, "session"));
+        return;
+    }
+    if (!g_strcmp0(cmd, "history")) {
+        ws_history(wc, rid, o);
+        return;
+    }
     if (!g_strcmp0(cmd, "status")) {
         g_autoptr(JsonNode) st = devmgr_status_json();
         g_autofree char *s = json_node_to_compact(st);
@@ -443,16 +568,21 @@ static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message
 
 static void on_ws_closed(SoupWebsocketConnection *c, gpointer ud)
 {
-    ws_clients = g_list_remove(ws_clients, c);
-    g_object_unref(c);
+    WsClient *wc = ud;
+    ws_clients = g_list_remove(ws_clients, wc);
+    g_clear_pointer(&wc->sub, g_free);
+    ws_client_unref(wc);
 }
 
 static void ws_handler(SoupServer *srv, SoupServerMessage *msg, const char *path, SoupWebsocketConnection *c, gpointer ud)
 {
-    ws_clients = g_list_prepend(ws_clients, g_object_ref(c));
+    WsClient *wc = g_new0(WsClient, 1);
+    wc->conn = g_object_ref(c);
+    wc->refs = 1;
+    ws_clients = g_list_prepend(ws_clients, wc);
     soup_websocket_connection_set_keepalive_interval(c, 15);
-    g_signal_connect(c, "message", G_CALLBACK(on_ws_message), NULL);
-    g_signal_connect(c, "closed", G_CALLBACK(on_ws_closed), NULL);
+    g_signal_connect(c, "message", G_CALLBACK(on_ws_message), wc);
+    g_signal_connect(c, "closed", G_CALLBACK(on_ws_closed), wc);
     g_autoptr(JsonNode) st = devmgr_status_json();
     g_autofree char *s = json_node_to_compact(st);
     ws_send(c, s);
@@ -490,9 +620,10 @@ void web_stop(void)
     g_clear_handle_id(&status_id, g_source_remove);
     g_clear_handle_id(&status_periodic_id, g_source_remove);
     for (GList *l = ws_clients; l; l = l->next) {
-        g_signal_handlers_disconnect_by_func(l->data, on_ws_closed, NULL);
-        soup_websocket_connection_close(l->data, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, "shutdown");
-        g_object_unref(l->data);
+        WsClient *wc = l->data;
+        g_signal_handlers_disconnect_by_func(wc->conn, on_ws_closed, wc);
+        soup_websocket_connection_close(wc->conn, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, "shutdown");
+        ws_client_unref(wc);
     }
     g_clear_pointer(&ws_clients, g_list_free);
     if (server) {

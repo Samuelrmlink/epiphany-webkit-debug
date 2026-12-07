@@ -177,6 +177,9 @@ JsonNode *sessions_index_json(const char *device);
 /* Lookup a session file path by id (NULL if unknown). */
 char *sessions_path_for_id(const char *id);
 gboolean sessions_is_live(const char *id);
+/* Start time and newest record time (end time when finished); flushes a live session's file
+ * so that every record up to *last can be read from disk. */
+gboolean sessions_bounds(const char *id, double *start, double *last, gboolean *is_live);
 
 /* ---- query store (store.c) --------------------------------------------- */
 
@@ -184,7 +187,14 @@ void store_init(void);
 void store_shutdown(void);
 /* Returns JSON text for series in [from,to] (NAN for open ends; or the final `last` seconds
  * when last > 0 and from is NAN), downsampled to ~points buckets. */
-char *store_series(const char *id, double from, double to, double last, int points, GError **error);
+char *store_series(const char *id, double from, double to, double last, int points,
+                   const char *const *threads, GError **error);
+/* Same, but never blocks the main loop on loading a session file (parsed in a thread);
+ * cb gets the JSON (caller frees) or an error message. threads: fixed thread columns, or NULL
+ * for the busiest in range. */
+typedef void (*StoreSeriesCb)(char *json, const char *error, gpointer user_data);
+void store_series_async(const char *id, double from, double to, int points, const char *const *threads,
+                        StoreSeriesCb cb, gpointer user_data);
 gboolean devmgr_spec_from_json(JsonObject *o, DeviceSpec *s, GError **error);
 void store_forget(const char *id);
 

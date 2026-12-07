@@ -11,6 +11,7 @@
 typedef struct {
     char *id, *device, *path, *name, *url, *reason;
     double start, end;     /* end NAN while live / unknown */
+    double last_t;         /* time of the newest record written (live sessions) */
     gint64 peak_mem;       /* -1 unknown */
     gboolean live;
 } IndexEntry;
@@ -118,6 +119,27 @@ char *sessions_path_for_id(const char *id)
 {
     IndexEntry *e = id ? g_hash_table_lookup(index_tbl, id) : NULL;
     return e ? g_strdup(e->path) : NULL;
+}
+
+gboolean sessions_bounds(const char *id, double *start, double *last, gboolean *is_live)
+{
+    IndexEntry *e = id ? g_hash_table_lookup(index_tbl, id) : NULL;
+    if (!e)
+        return FALSE;
+    *start = e->start;
+    *is_live = e->live;
+    *last = e->live ? e->last_t : e->end;
+    if (e->live) {  /* make everything up to *last readable from the file */
+        GHashTableIter hi;
+        gpointer k, v;
+        g_hash_table_iter_init(&hi, live);
+        while (g_hash_table_iter_next(&hi, &k, &v)) {
+            Session *s = k;
+            if (s->e == e)
+                fflush(s->fp);
+        }
+    }
+    return TRUE;
 }
 
 gboolean sessions_is_live(const char *id)
@@ -359,6 +381,7 @@ Session *session_open(const char *device, const char *device_addr, guint64 conn_
     e->url = g_strdup(target_url);
     e->start = t;
     e->end = NAN;
+    e->last_t = t;
     e->peak_mem = 0;
     e->live = TRUE;
 
@@ -398,6 +421,12 @@ Session *session_open(const char *device, const char *device_addr, guint64 conn_
 
 void session_write(Session *s, char *line)
 {
+    const char *tp = strstr(line, "\"t\":");  /* records start {"k":..,"t":<time>,... */
+    if (tp) {
+        double t = g_ascii_strtod(tp + 4, NULL);
+        if (isfinite(t) && t > s->e->last_t)
+            s->e->last_t = t;
+    }
     fputs(line, s->fp);
     fputc('\n', s->fp);
     s->dirty = TRUE;
