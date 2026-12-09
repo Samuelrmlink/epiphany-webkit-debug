@@ -406,6 +406,31 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         reply_error(msg, 405, "method not allowed");
         return;
     }
+    if (np == 3 && (!strcmp(parts[2], "stop") || !strcmp(parts[2], "restart"))) {
+        if (method != SOUP_METHOD_POST) {
+            reply_error(msg, 405, "method not allowed");
+            return;
+        }
+        g_autoptr(JsonNode) n = sessions_get_json(id);
+        if (!n) {
+            reply_error(msg, 404, "unknown session");
+            return;
+        }
+        JsonObject *o = json_node_get_object(n);
+        Device *d = devmgr_get(jobj_str(o, "device"));
+        if (!d) {
+            reply_error(msg, 404, "device is no longer configured");
+            return;
+        }
+        gboolean ok = !strcmp(parts[2], "stop")
+            ? device_stop_session(d, id, &err)
+            : device_restart_session(d, id, &err);
+        if (!ok)
+            reply_error(msg, status_for_error(err), err->message);
+        else
+            reply_ok(msg);
+        return;
+    }
     reply_error(msg, 404, "not found");
 }
 
@@ -636,6 +661,28 @@ static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message
                 device_resume(l->data);
         }
         g_list_free(list);
+        ws_reply(c, rid, TRUE, NULL);
+        return;
+    }
+    if (!g_strcmp0(cmd, "stop-session") || !g_strcmp0(cmd, "restart-session")) {
+        const char *sid = jobj_str(o, "session");
+        Device *sd = d;
+        if (!sd && sid) {
+            g_autoptr(JsonNode) n = sessions_get_json(sid);
+            if (n)
+                sd = devmgr_get(jobj_str(json_node_get_object(n), "device"));
+        }
+        if (!sd) {
+            ws_reply(c, rid, FALSE, "unknown session or device");
+            return;
+        }
+        gboolean ok = !g_strcmp0(cmd, "stop-session")
+            ? device_stop_session(sd, sid, &err)
+            : device_restart_session(sd, sid, &err);
+        if (!ok) {
+            ws_reply(c, rid, FALSE, err->message);
+            return;
+        }
         ws_reply(c, rid, TRUE, NULL);
         return;
     }

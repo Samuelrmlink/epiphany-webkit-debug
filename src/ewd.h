@@ -137,6 +137,8 @@ const char *device_state_str(DeviceState s);
 JsonNode *device_status_json(Device *d);
 /* Send a domain command to every attached target (or the one owning session_id). */
 int device_command(Device *d, const char *session_id, const char *what, GError **error);
+gboolean device_stop_session(Device *d, const char *session_id, GError **error);
+gboolean device_restart_session(Device *d, const char *session_id, GError **error);
 
 /* Internal API used by target.c */
 void device_send_to_backend(Device *d, guint64 conn_id, guint64 target_id, const char *json);
@@ -159,6 +161,10 @@ Session *target_session(Target *t);
 JsonNode *target_status_json(Target *t);
 gboolean target_command(Target *t, const char *what, GError **error);
 gboolean target_is_stalled_hard(Target *t);
+/* Close the current recording; the inspector stays attached. */
+void target_stop_session(Target *t, const char *reason);
+/* Close the current recording if any and open a new session file. */
+gboolean target_restart_session(Target *t, GError **error);
 
 /* ---- sessions / recording (sessions.c) --------------------------------- */
 

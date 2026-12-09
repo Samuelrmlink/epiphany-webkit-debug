@@ -697,6 +697,61 @@ int device_command(Device *d, const char *sid, const char *what, GError **error)
     return n;
 }
 
+gboolean device_stop_session(Device *d, const char *sid, GError **error)
+{
+    if (!d || !sid || !*sid) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "missing session");
+        return FALSE;
+    }
+    GHashTableIter hi;
+    gpointer k, v;
+    g_hash_table_iter_init(&hi, d->targets);
+    while (g_hash_table_iter_next(&hi, &k, &v)) {
+        Session *s = target_session(v);
+        if (!s || g_strcmp0(session_id(s), sid))
+            continue;
+        target_stop_session(v, "stopped");
+        return TRUE;
+    }
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "session is not live on this device");
+    return FALSE;
+}
+
+gboolean device_restart_session(Device *d, const char *sid, GError **error)
+{
+    if (!d) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "unknown device");
+        return FALSE;
+    }
+    if (device_is_paused(d)) {
+        device_resume(d);
+        return TRUE;
+    }
+    int n = 0;
+    GHashTableIter hi;
+    gpointer k, v;
+    if (sid && *sid) {
+        g_hash_table_iter_init(&hi, d->targets);
+        while (g_hash_table_iter_next(&hi, &k, &v)) {
+            Session *s = target_session(v);
+            if (s && !g_strcmp0(session_id(s), sid))
+                return target_restart_session(v, error);
+        }
+    }
+    g_hash_table_iter_init(&hi, d->targets);
+    while (g_hash_table_iter_next(&hi, &k, &v)) {
+        if (target_restart_session(v, error))
+            n++;
+        else
+            return FALSE;
+    }
+    if (n > 0)
+        return TRUE;
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                "device is not attached; wait for a reconnect or use Record");
+    return FALSE;
+}
+
 JsonNode *device_status_json(Device *d)
 {
     g_autoptr(JsonBuilder) b = json_builder_new();

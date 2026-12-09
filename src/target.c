@@ -806,6 +806,28 @@ gboolean target_is_stalled_hard(Target *t)
     return since_rx > (double)cfg->stall_timeout * HARD_STALL_FACTOR;
 }
 
+void target_stop_session(Target *t, const char *reason)
+{
+    if (!t || !t->session)
+        return;
+    session_close(t->session, reason ? reason : "stopped");
+    t->session = NULL;
+    device_notify_changed(t->dev);
+}
+
+gboolean target_restart_session(Target *t, GError **error)
+{
+    if (!t) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no target");
+        return FALSE;
+    }
+    if (t->session)
+        target_stop_session(t, "restarted");
+    if (t->tracking)
+        ensure_session(t);
+    return TRUE;
+}
+
 gboolean target_command(Target *t, const char *what, GError **error)
 {
     if (!t->tracking) {

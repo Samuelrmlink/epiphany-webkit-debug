@@ -212,6 +212,10 @@ function renderDevices() {
 function recLine(d) {
   const policy = (d.auto_record ? 'auto-record' : 'manual') + (d.auto_resume ? ` · auto-resume ${d.auto_resume} min` : '');
   if (!d.enabled) return el('div', { class: 'rec-line' }, 'disabled');
+  const liveN = (d.targets || []).filter((t) => t.session).length;
+  if (!d.paused && d.state === 'attached' && !liveN)
+    return el('div', { class: 'rec-line off', title: 'Inspector is held but this recording was stopped. Restart session to open a new file.' },
+      'Session stopped · inspector held', el('span', { class: 'rec-policy' }, ' · ' + policy));
   if (!d.paused) return el('div', { class: 'rec-line on', title: 'Recording to disk on the server, whether or not a browser is open' },
     el('span', { class: 'rec-dot' }), 'Recording', el('span', { class: 'rec-policy' }, ' · ' + policy));
   const left = d.resume_at ? Math.max(0, d.resume_at - Date.now() / 1000) : 0;
@@ -328,6 +332,8 @@ function renderHeader() {
   $('#vMeta').textContent = `${s.device}${s.url ? ' · ' + s.url : ''} · started ${fmtDate(s.start)} · ${end} · ${s.id}`;
   $('#rawBtn').href = `/api/sessions/${encodeURIComponent(s.id)}/raw`;
   $('#gcBtn').disabled = $('#snapBtn').disabled = !s.live;
+  $('#stopSessBtn').disabled = !s.live;
+  $('#restartSessBtn').disabled = !s.device;
   renderNotesPanel();
 }
 
@@ -1422,6 +1428,26 @@ function setupControls() {
   $('#zoomOut').onclick = () => zoom(2);
   $('#panL').onclick = () => pan(-0.5);
   $('#panR').onclick = () => pan(0.5);
+  $('#stopSessBtn').onclick = async () => {
+    const s = currentEntry();
+    if (!s || !s.live) return;
+    if (!confirm('End this recording? The inspector stays attached. Use Restart session to begin a new file, or Pause on the device to release the inspector.'))
+      return;
+    try { await api(sessApi(s.id) + '/stop', { method: 'POST' }); }
+    catch (e) { toast(e.message); }
+  };
+  $('#restartSessBtn').onclick = async () => {
+    const s = currentEntry();
+    if (!s) return;
+    const msg = s.live
+      ? 'Close this recording and start a new session file on the same device?'
+      : 'Start a new recording on this device?';
+    if (!confirm(msg)) return;
+    state.follow = true;
+    $('#follow').checked = true;
+    try { await api(sessApi(s.id) + '/restart', { method: 'POST' }); }
+    catch (e) { toast(e.message); }
+  };
   $('#gcBtn').onclick = () => { const s = currentEntry(); if (s) wsSend({ cmd: 'gc', device: s.device, session: s.id }); };
   $('#snapBtn').onclick = () => {
     const s = currentEntry();
