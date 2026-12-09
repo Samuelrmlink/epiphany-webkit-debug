@@ -52,7 +52,7 @@
     <div id="view" class="hidden">
       <div class="view-head">
         <div class="title">
-          <h1 id="vTitle"></h1>
+          <h1 id="vTitle" class="sess-title" title="Click to rename this session"></h1>
           <div id="vMeta" class="meta"></div>
         </div>
         <div class="controls">
@@ -65,12 +65,18 @@
           <button id="zoomIn" class="ghost" title="Zoom in">+</button>
           <button id="panL" class="ghost" title="Pan left">◀</button>
           <button id="panR" class="ghost" title="Pan right">▶</button>
+          <button id="addNoteBtn" class="ghost" title="Place a timestamp comment on the charts">Add note</button>
           <button id="gcBtn" class="ghost" title="Force a JavaScript garbage collection on the device">GC</button>
           <button id="snapBtn" class="ghost" title="Take a JavaScriptCore heap snapshot (heavy on the device)">Heap snapshot</button>
           <a id="rawBtn" class="button ghost" download>Download NDJSON</a>
         </div>
       </div>
-      <div class="hint">Drag across a chart to zoom in, <b>Ctrl</b> + scroll to zoom around the cursor, <b>Shift</b> + scroll to pan, double-click to show everything.</div>
+      <div class="hint">Drag across a chart to zoom in, <b>Ctrl</b> + scroll to zoom around the cursor, <b>Shift</b> + scroll to pan, double-click to show everything. <b>Add note</b> then click a chart to drop a timestamp comment (vertical line). Hover or click the line to read it — notes are edited in the panel, not by dragging.</div>
+      <div class="notes-box">
+        <label class="notes-label" for="sessComment">Session notes</label>
+        <textarea id="sessComment" rows="3" placeholder="Notes about this recording as a whole…"></textarea>
+        <div id="noteList" class="note-list"></div>
+      </div>
       <div id="stats" class="stats"></div>
       <div class="charts">
         <div class="chart-box"><h3>Memory <span class="h3sub">by category (stacked)</span></h3><div id="cMem"></div></div>
@@ -93,6 +99,18 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
+<div id="placeHint" class="place-hint hidden">Click a chart to place the note · Esc to cancel</div>
+<div id="noteTip" class="note-tip hidden"></div>
+<div id="noteEditor" class="note-editor hidden">
+  <div id="noteEdTime" class="note-ed-time"></div>
+  <textarea id="noteEdText" rows="4" placeholder="Timestamp comment…"></textarea>
+  <div class="row">
+    <button type="button" id="noteEdSave">Save</button>
+    <button type="button" id="noteEdMove" class="ghost">Move on chart…</button>
+    <button type="button" id="noteEdDel" class="ghost">Delete</button>
+    <button type="button" id="noteEdCancel" class="ghost">Cancel</button>
+  </div>
+</div>
 <script src="vendor/uPlot.iife.min.js"></script>
 <script src="app.js"></script>
 </body>

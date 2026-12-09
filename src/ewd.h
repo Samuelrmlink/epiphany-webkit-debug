@@ -174,9 +174,20 @@ void session_set_peak_mem(Session *s, gint64 bytes);
 char *sessions_snapshot_dir(void);
 /* Index (JSON array) of sessions, optionally filtered by device. */
 JsonNode *sessions_index_json(const char *device);
+/* One session's index entry (includes title, comment, timestamp markers), or NULL. */
+JsonNode *sessions_get_json(const char *id);
 /* Lookup a session file path by id (NULL if unknown). */
 char *sessions_path_for_id(const char *id);
 gboolean sessions_is_live(const char *id);
+/* User notes live in a sidecar next to the NDJSON so recordings stay append-only.
+ * title/comment NULL or "" clears. Marker `at` is UNIX seconds (graph time). */
+gboolean sessions_set_title(const char *id, const char *title, GError **error);
+gboolean sessions_set_comment(const char *id, const char *comment, GError **error);
+gboolean sessions_add_marker(const char *id, double at, const char *text, char **out_id, GError **error);
+/* `at` NAN = keep; `text` NULL = keep. */
+gboolean sessions_update_marker(const char *id, const char *marker_id, double at, const char *text,
+                                GError **error);
+gboolean sessions_delete_marker(const char *id, const char *marker_id, GError **error);
 /* Start time and newest record time (end time when finished); flushes a live session's file
  * so that every record up to *last can be read from disk. */
 gboolean sessions_bounds(const char *id, double *start, double *last, gboolean *is_live);

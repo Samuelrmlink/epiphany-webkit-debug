@@ -151,6 +151,11 @@ attached"*, and epiphany-webkit-debug keeps retrying with backoff.
   `paused`, …), the last error, and the current memory/CPU/latency of each attached page.
   Click a page to open its live session.
 * **Sessions**: every session, newest first, with duration, end reason and peak memory.
+  Click the session title to **rename** it. Session-wide notes sit above the charts.
+  **Add note**, then click a chart, to drop a timestamp comment (indigo dashed vertical
+  line on every graph). Hover the line to read it; click it to edit. Move uses
+  “Move on chart…” and another click — notes are not drag-movable, so they cannot
+  shift by accident.
   Possible end reasons are `disconnect`, `target-closed` (web process exited or crashed),
   `stall`, `paused`, `shutdown`, `removed`, `reconfigured`, and `unclean` (epiphany-webkit-debug itself was
   killed).
@@ -183,6 +188,7 @@ attached"*, and epiphany-webkit-debug keeps retrying with backoff.
 ```
 <data-dir>/
   sessions/<device>/<device>_<UTCstart>_<conn>-<target>.ndjson   one file per session
+  sessions/<device>/<id>.notes.json   rename, session notes, timestamp comments (optional)
   index.json        session index (derived; rebuilt from the files at startup)
   devices.json      devices added at runtime
   snapshots/        heap snapshots
@@ -221,10 +227,13 @@ private resident memory; `jit` and `page` are always 0 there.
 | `PATCH /api/devices/NAME` `{host?,port?,target_match?,enabled?,auto_record?,auto_resume?}` · `DELETE /api/devices/NAME` | edit / remove a runtime device |
 | `POST /api/devices/NAME/pause` · `…/resume` | release / re-acquire the inspector |
 | `POST /api/devices/NAME/command` `{cmd:"gc"\|"heap-snapshot", session?}` | run a command on the device |
-| `GET /api/sessions?device=` | session index |
+| `GET /api/sessions?device=` | session index (includes `title`, `comment`, `markers`) |
+| `GET /api/sessions/ID` · `PATCH /api/sessions/ID` `{title?,comment?}` | one session / rename and session notes |
+| `POST /api/sessions/ID/comments` `{at,text}` | add a timestamp comment (`at` is UNIX seconds) |
+| `PATCH /api/sessions/ID/comments/CID` `{at?,text?}` · `DELETE …/CID` | edit or remove a timestamp comment |
 | `GET /api/sessions/ID/series?from=&to=&last=&points=` | downsampled series and events for a range |
 | `GET /api/sessions/ID/raw` | the NDJSON file |
-| `WS /ws` | server pushes `status`, `session` (start/end) and `tick` (session has new data) to every client. Client sends `{cmd:"subscribe",session}` → `{type:"subscribed",live,start,last}`, after which every record of that session arrives as `{type:"rec",rec}` as it is written; `{cmd:"history",session,from,to,points,threads?,req}` → `{type:"history",req,data}` (same shape as `/series`) for anything up to `last`. Also `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?,minutes?}`, `{cmd:"pause-all"\|"resume-all"}` |
+| `WS /ws` | server pushes `status`, `session` (start/end/update) and `tick` (session has new data) to every client. `session` `update` is sent when notes change. Client sends `{cmd:"subscribe",session}` → `{type:"subscribed",live,start,last}`, after which every record of that session arrives as `{type:"rec",rec}` as it is written; `{cmd:"history",session,from,to,points,threads?,req}` → `{type:"history",req,data}` (same shape as `/series`) for anything up to `last`. Also `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?,minutes?}`, `{cmd:"pause-all"\|"resume-all"}` |
 
 ## How it works
 

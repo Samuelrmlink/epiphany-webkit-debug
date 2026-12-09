@@ -111,6 +111,7 @@ function onWsMessage(m) {
       break;
     case 'session': {
       const s = m.session;
+      if (s) mergeSession(s);
       loadSessions().then(() => {
         const cur = currentEntry();
         // Follow-live: when the watched device starts a new session (reconnect / crash
@@ -119,8 +120,9 @@ function onWsMessage(m) {
             (!cur.name || cur.name === s.name)) {
           toast(`New session on ${s.device} – switching`);
           selectSession(s.id, { keepFollow: true });
-        } else if (cur && cur.id === s.id) {
+        } else if (s && state.sel === s.id) {
           renderHeader();
+          redrawNoteMarks();
         }
       });
       break;
@@ -255,6 +257,13 @@ async function loadSessions() {
 }
 const currentEntry = () => state.sessions.find((s) => s.id === state.sel);
 
+function mergeSession(s) {
+  if (!s || !s.id) return;
+  const i = state.sessions.findIndex((x) => x.id === s.id);
+  if (i >= 0) state.sessions[i] = { ...state.sessions[i], ...s };
+  else state.sessions.unshift(s);
+}
+
 function renderSessions() {
   const filter = $('#sessFilter').value;
   const root = $('#sessions');
@@ -263,15 +272,24 @@ function renderSessions() {
   if (!list.length) root.append(el('div', { class: 'dev-addr' }, 'No sessions recorded yet.'));
   for (const s of list) {
     const dur = (s.live ? Date.now() / 1000 : s.end) - s.start;
+    const nMark = (s.markers || []).length;
+    const primary = s.title || `${s.device} · ${fmtDate(s.start)}`;
+    const secondary = (s.title ? `${s.device} · ${fmtDate(s.start)} · ` : '') +
+      `${s.name || s.url || ''} · ${s.live ? 'live' : s.reason}` +
+      (s.peak_mem ? ` · peak ${fmtBytes(s.peak_mem)}` : '') +
+      (nMark ? ` · ${nMark} note${nMark === 1 ? '' : 's'}` : '');
     root.append(el('div', { class: 'sess' + (s.id === state.sel ? ' active' : ''), onclick: () => selectSession(s.id, { follow: s.live }) },
       el('div', { class: 's1' },
-        el('span', {}, s.live ? el('span', { class: 'live-dot', title: 'live' }) : null, `${s.device} · ${fmtDate(s.start)}`),
+        el('span', {}, s.live ? el('span', { class: 'live-dot', title: 'live' }) : null, primary),
         el('span', {}, fmtDur(dur))),
-      el('div', { class: 's2' }, `${s.name || s.url || ''} · ${s.live ? 'live' : s.reason}` + (s.peak_mem ? ` · peak ${fmtBytes(s.peak_mem)}` : ''))));
+      el('div', { class: 's2' }, secondary)));
   }
 }
 
 function selectSession(id, opts = {}) {
+  flushSessionComment();
+  closeNoteEditor();
+  cancelPlace();
   const entry = state.sessions.find((s) => s.id === id);
   state.sel = id;
   state.view = null;
@@ -292,11 +310,13 @@ function selectSession(id, opts = {}) {
 function renderHeader() {
   const s = currentEntry();
   if (!s) return;
-  $('#vTitle').textContent = `${s.device} — ${s.name || s.url || 'session'}`;
+  if (!$('#vTitle input'))
+    $('#vTitle').textContent = s.title || `${s.device} — ${s.name || s.url || 'session'}`;
   const end = s.live ? 'live' : `ended ${fmtDate(s.end)} (${s.reason})`;
-  $('#vMeta').textContent = `${s.url || ''} · started ${fmtDate(s.start)} · ${end} · ${s.id}`;
+  $('#vMeta').textContent = `${s.device}${s.url ? ' · ' + s.url : ''} · started ${fmtDate(s.start)} · ${end} · ${s.id}`;
   $('#rawBtn').href = `/api/sessions/${encodeURIComponent(s.id)}/raw`;
   $('#gcBtn').disabled = $('#snapBtn').disabled = !s.live;
+  renderNotesPanel();
 }
 
 function markSpan() {
@@ -607,13 +627,12 @@ function markersPlugin() {
     hooks: {
       draw: (u) => {
         const d = state.data;
-        if (!d || !d.events) return;
         const ctx = u.ctx, { left, top, width, height } = u.bbox;
         ctx.save();
         ctx.beginPath();
         ctx.rect(left, top, width, height);
         ctx.clip();
-        for (const e of d.events) {
+        for (const e of (d && d.events) || []) {
           if (!MARKER_KINDS.includes(e.k) || state.hiddenKinds.has(e.k)) continue;
           let color, full = true, dash = null;
           switch (e.k) {
@@ -637,10 +656,78 @@ function markersPlugin() {
           ctx.lineTo(x, top + height);
           ctx.stroke();
         }
+        drawNoteLines(u);
         ctx.restore();
+        layoutNoteHits(u);
       },
     },
   };
+}
+
+function drawNoteLines(u) {
+  const s = currentEntry();
+  const marks = s && s.markers;
+  if (!marks || !marks.length) return;
+  const ctx = u.ctx, { left, top, width, height } = u.bbox;
+  const active = noteUI.open && noteUI.open.id;
+  for (const m of marks) {
+    const x = Math.round(u.valToPos(m.at, 'x', true)) + 0.5;
+    if (x < left - 1 || x > left + width + 1) continue;
+    ctx.strokeStyle = cssv('--ev-note');
+    ctx.globalAlpha = m.id === active ? 1 : 0.9;
+    ctx.lineWidth = (m.id === active ? 2 : 1.5) * devicePixelRatio;
+    ctx.setLineDash([5 * devicePixelRatio, 4 * devicePixelRatio]);
+    ctx.beginPath();
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, top + height);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
+}
+
+function layoutNoteHits(u) {
+  let layer = u.over.querySelector('.note-layer');
+  if (!layer) {
+    layer = el('div', { class: 'note-layer' });
+    u.over.append(layer);
+  }
+  const s = currentEntry();
+  const marks = (s && s.markers) || [];
+  const cssW = u.over.clientWidth;
+  layer.replaceChildren(...marks.map((m) => {
+    const x = u.valToPos(m.at, 'x');
+    if (x < -6 || x > cssW + 6) return null;
+    const hit = el('div', {
+      class: 'note-hit' + (noteUI.open && noteUI.open.id === m.id ? ' active' : ''),
+      style: `left:${x}px`,
+      'data-id': m.id,
+      onmouseenter: (ev) => showNoteTip(m, ev),
+      onmousemove: (ev) => showNoteTip(m, ev),
+      onmouseleave: hideNoteTip,
+      onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); openNoteEditor(m, ev); },
+    });
+    return hit;
+  }).filter(Boolean));
+}
+
+function notesReadyHook(u) {
+  u.over.addEventListener('mousedown', (e) => {
+    if (noteUI.mode !== 'place' && noteUI.mode !== 'move') return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  u.over.addEventListener('click', (e) => {
+    if (noteUI.mode !== 'place' && noteUI.mode !== 'move') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = u.over.getBoundingClientRect();
+    finishPlace(u.posToVal(e.clientX - rect.left, 'x'));
+  });
+}
+
+function redrawNoteMarks() {
+  for (const u of charts) u.redraw(false, false);
 }
 
 // Wheel over a chart: plain = scroll the page (left alone), Ctrl/Cmd = zoom around the
@@ -741,6 +828,7 @@ function wheelZoomPlugin() {
           }
         }, { passive: false });
         u.over.addEventListener('dblclick', () => setView(null));
+        notesReadyHook(u);
       },
     },
   };
@@ -768,6 +856,10 @@ function baseOpts(height, series, axes, isMem = false) {
     plugins: [backfillPlugin(isMem), markersPlugin(), wheelZoomPlugin()],
     hooks: {
       setSelect: [(u) => {
+        if (noteUI.mode === 'place' || noteUI.mode === 'move') {
+          u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
+          return;
+        }
         if (u.select.width < 4) return;
         const a = u.posToVal(u.select.left, 'x'), b = u.posToVal(u.select.left + u.select.width, 'x');
         u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
@@ -957,6 +1049,246 @@ function renderEvents() {
     el('td', {}, evDetail(e)))));
 }
 
+/* ---------- session rename + notes ---------- */
+const noteUI = { mode: null, moveId: null, open: null, commentTimer: 0, commentDirty: false };
+
+function sessApi(id) {
+  return '/api/sessions/' + encodeURIComponent(id);
+}
+
+async function patchSession(body) {
+  const s = currentEntry();
+  if (!s) return;
+  try {
+    const j = await api(sessApi(s.id), { method: 'PATCH', body: JSON.stringify(body) });
+    mergeSession(j);
+    renderSessions();
+    renderHeader();
+    redrawNoteMarks();
+    return j;
+  } catch (e) { toast(e.message); }
+}
+
+function renderNotesPanel() {
+  const s = currentEntry();
+  const ta = $('#sessComment');
+  if (!s) return;
+  if (document.activeElement !== ta && !noteUI.commentDirty)
+    ta.value = s.comment || '';
+  const list = $('#noteList');
+  const marks = [...(s.markers || [])].sort((a, b) => a.at - b.at);
+  if (!marks.length) {
+    list.replaceChildren();
+    return;
+  }
+  list.replaceChildren(...marks.map((m) => el('div', {
+    class: 'note-item',
+    title: 'Open this timestamp comment',
+    onclick: (ev) => { ev.stopPropagation(); setView(m.at - 30, m.at + 30); openNoteEditor(m, ev); },
+  },
+    el('span', { class: 'mark' }),
+    el('span', { class: 't' }, fmtClock(m.at, true)),
+    el('span', { class: 'txt' }, m.text))));
+}
+
+function startTitleEdit() {
+  const s = currentEntry();
+  if (!s || $('#vTitle input')) return;
+  const cur = s.title || '';
+  const inp = el('input', {
+    value: cur, maxlength: '200',
+    placeholder: `${s.device} — ${s.name || s.url || 'session'}`,
+    onclick: (ev) => ev.stopPropagation(),
+  });
+  $('#vTitle').replaceChildren(inp);
+  inp.focus();
+  inp.select();
+  const finish = async (save) => {
+    if (!$('#vTitle input')) return;
+    const next = inp.value.trim();
+    $('#vTitle').textContent = next || `${s.device} — ${s.name || s.url || 'session'}`;
+    if (save && next !== (s.title || ''))
+      await patchSession({ title: next });
+    else
+      renderHeader();
+  };
+  inp.onkeydown = (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+    if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+  };
+  inp.onblur = () => finish(true);
+}
+
+function flushSessionComment() {
+  clearTimeout(noteUI.commentTimer);
+  noteUI.commentTimer = 0;
+  if (!noteUI.commentDirty) return;
+  const s = currentEntry();
+  const ta = $('#sessComment');
+  if (!s || !ta) return;
+  noteUI.commentDirty = false;
+  const next = ta.value;
+  if ((s.comment || '') === next) return;
+  patchSession({ comment: next });
+}
+
+function scheduleCommentSave() {
+  noteUI.commentDirty = true;
+  clearTimeout(noteUI.commentTimer);
+  noteUI.commentTimer = setTimeout(flushSessionComment, 700);
+}
+
+function showNoteTip(m, ev) {
+  if (noteUI.open && noteUI.open.id === m.id) { hideNoteTip(); return; }
+  const tip = $('#noteTip');
+  tip.textContent = m.text;
+  tip.classList.remove('hidden');
+  const pad = 12;
+  let x = ev.clientX + 12, y = ev.clientY + 16;
+  requestAnimationFrame(() => {
+    const r = tip.getBoundingClientRect();
+    if (x + r.width > innerWidth - pad) x = ev.clientX - r.width - 12;
+    if (y + r.height > innerHeight - pad) y = ev.clientY - r.height - 12;
+    tip.style.left = Math.max(pad, x) + 'px';
+    tip.style.top = Math.max(pad, y) + 'px';
+  });
+}
+function hideNoteTip() { $('#noteTip').classList.add('hidden'); }
+
+function positionEditor(ev) {
+  const box = $('#noteEditor');
+  const pad = 12;
+  let x = (ev && ev.clientX) || innerWidth / 2;
+  let y = (ev && ev.clientY) || 120;
+  box.classList.remove('hidden');
+  const r = box.getBoundingClientRect();
+  if (x + r.width > innerWidth - pad) x = innerWidth - r.width - pad;
+  if (y + r.height > innerHeight - pad) y = innerHeight - r.height - pad;
+  box.style.left = Math.max(pad, x) + 'px';
+  box.style.top = Math.max(pad, y) + 'px';
+}
+
+function closeNoteEditor() {
+  noteUI.open = null;
+  $('#noteEditor').classList.add('hidden');
+  hideNoteTip();
+  redrawNoteMarks();
+}
+
+function openNoteEditor(m, ev) {
+  cancelPlace();
+  hideNoteTip();
+  noteUI.open = { ...m };
+  $('#noteEdText').value = m.text || '';
+  $('#noteEdTime').textContent = fmtDate(m.at) + (m.id ? '' : ' · new note');
+  $('#noteEdMove').classList.toggle('hidden', !m.id);
+  $('#noteEdDel').classList.toggle('hidden', !m.id);
+  positionEditor(ev);
+  $('#noteEdText').focus();
+  redrawNoteMarks();
+}
+
+function startPlace(mode, moveId) {
+  closeNoteEditor();
+  noteUI.mode = mode;
+  noteUI.moveId = moveId || null;
+  document.body.classList.add('placing-note');
+  $('#placeHint').textContent = mode === 'move'
+    ? 'Click a chart to move this note · Esc to cancel'
+    : 'Click a chart to place the note · Esc to cancel';
+  $('#placeHint').classList.remove('hidden');
+}
+
+function cancelPlace() {
+  noteUI.mode = null;
+  noteUI.moveId = null;
+  document.body.classList.remove('placing-note');
+  $('#placeHint').classList.add('hidden');
+}
+
+async function finishPlace(at) {
+  if (!isFinite(at)) { cancelPlace(); return; }
+  const mode = noteUI.mode, moveId = noteUI.moveId;
+  cancelPlace();
+  const s = currentEntry();
+  if (!s) return;
+  if (mode === 'move' && moveId) {
+    try {
+      const j = await api(`${sessApi(s.id)}/comments/${encodeURIComponent(moveId)}`, {
+        method: 'PATCH', body: JSON.stringify({ at }),
+      });
+      mergeSession(j);
+      renderSessions();
+      renderNotesPanel();
+      redrawNoteMarks();
+      const m = (j.markers || []).find((x) => x.id === moveId);
+      if (m) openNoteEditor(m);
+    } catch (e) { toast(e.message); }
+    return;
+  }
+  openNoteEditor({ id: null, at, text: '' });
+}
+
+async function saveNoteEditor() {
+  const s = currentEntry();
+  const open = noteUI.open;
+  if (!s || !open) return;
+  const text = $('#noteEdText').value;
+  if (!text.trim()) { toast('Comment text is empty'); return; }
+  try {
+    let j;
+    if (open.id) {
+      j = await api(`${sessApi(s.id)}/comments/${encodeURIComponent(open.id)}`, {
+        method: 'PATCH', body: JSON.stringify({ text }),
+      });
+    } else {
+      j = await api(`${sessApi(s.id)}/comments`, {
+        method: 'POST', body: JSON.stringify({ at: open.at, text }),
+      });
+    }
+    mergeSession(j);
+    closeNoteEditor();
+    renderSessions();
+    renderNotesPanel();
+    redrawNoteMarks();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteOpenNote() {
+  const s = currentEntry();
+  const open = noteUI.open;
+  if (!s || !open || !open.id) return;
+  if (!confirm('Delete this timestamp comment?')) return;
+  try {
+    await api(`${sessApi(s.id)}/comments/${encodeURIComponent(open.id)}`, { method: 'DELETE' });
+    s.markers = (s.markers || []).filter((m) => m.id !== open.id);
+    closeNoteEditor();
+    renderSessions();
+    renderNotesPanel();
+    redrawNoteMarks();
+  } catch (e) { toast(e.message); }
+}
+
+function setupNotes() {
+  $('#vTitle').onclick = startTitleEdit;
+  $('#sessComment').oninput = scheduleCommentSave;
+  $('#sessComment').onblur = flushSessionComment;
+  $('#addNoteBtn').onclick = () => startPlace('place');
+  $('#noteEdSave').onclick = saveNoteEditor;
+  $('#noteEdCancel').onclick = closeNoteEditor;
+  $('#noteEdMove').onclick = () => {
+    const open = noteUI.open;
+    if (!open || !open.id) return;
+    startPlace('move', open.id);
+  };
+  $('#noteEdDel').onclick = deleteOpenNote;
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    if (noteUI.mode) { cancelPlace(); ev.preventDefault(); }
+    else if (noteUI.open) { closeNoteEditor(); ev.preventDefault(); }
+  });
+}
+
 /* ---------- wiring ---------- */
 function setupControls() {
   for (const b of document.querySelectorAll('#spans button')) {
@@ -1013,4 +1345,5 @@ function setupControls() {
 
 setupAddForm();
 setupControls();
+setupNotes();
 connectWs();

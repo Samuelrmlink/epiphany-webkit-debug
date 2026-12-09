@@ -148,6 +148,62 @@ static void test_rec(void)
     g_free(s);
 }
 
+static void test_session_notes(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree char *dir = g_dir_make_tmp("ewd-notes-XXXXXX", &err);
+    g_assert_no_error(err);
+    cfg->data_dir = dir;
+    sessions_init();
+    Session *s = session_open("helm", "127.0.0.1:9222", 1, 1, "App", "http://x/", "[]");
+    const char *id = session_id(s);
+
+    g_assert_true(sessions_set_title(id, "  Radio spike  ", NULL));
+    g_assert_true(sessions_set_comment(id, "looked at memory", NULL));
+    g_autofree char *mid = NULL;
+    g_assert_true(sessions_add_marker(id, 1700000000.25, "  tapped  ", &mid, NULL));
+    g_assert_nonnull(mid);
+
+    g_autoptr(JsonNode) n = sessions_get_json(id);
+    JsonObject *o = json_node_get_object(n);
+    g_assert_cmpstr(jobj_str(o, "title"), ==, "Radio spike");
+    g_assert_cmpstr(jobj_str(o, "comment"), ==, "looked at memory");
+    JsonArray *ms = jobj_arr(o, "markers");
+    g_assert_cmpuint(json_array_get_length(ms), ==, 1);
+    JsonObject *m = json_array_get_object_element(ms, 0);
+    g_assert_cmpstr(jobj_str(m, "id"), ==, mid);
+    g_assert_cmpstr(jobj_str(m, "text"), ==, "tapped");
+    g_assert_cmpfloat(jobj_num(m, "at", 0), ==, 1700000000.25);
+
+    g_assert_true(sessions_update_marker(id, mid, 1700000100, "moved here", NULL));
+    g_autoptr(JsonNode) n1 = sessions_get_json(id);
+    JsonObject *m1 = json_array_get_object_element(jobj_arr(json_node_get_object(n1), "markers"), 0);
+    g_assert_cmpstr(jobj_str(m1, "text"), ==, "moved here");
+    g_assert_cmpfloat(jobj_num(m1, "at", 0), ==, 1700000100);
+
+    g_assert_false(sessions_update_marker(id, "missing", NAN, "x", NULL));
+    g_assert_false(sessions_add_marker(id, NAN, "x", NULL, NULL));
+    g_assert_false(sessions_add_marker(id, 1, "   ", NULL, NULL));
+    g_assert_false(sessions_set_title("no-such", "x", NULL));
+
+    g_assert_true(sessions_set_title(id, "  ", NULL));
+    g_autoptr(JsonNode) n2 = sessions_get_json(id);
+    g_assert_null(jobj_str(json_node_get_object(n2), "title"));
+
+    g_autofree char *path = sessions_path_for_id(id);
+    g_assert_true(g_str_has_suffix(path, ".ndjson"));
+    g_autofree char *notes = g_strdup_printf("%.*s.notes.json", (int)(strlen(path) - 7), path);
+    g_assert_true(g_file_test(notes, G_FILE_TEST_EXISTS));
+
+    g_assert_true(sessions_delete_marker(id, mid, NULL));
+    g_autoptr(JsonNode) n3 = sessions_get_json(id);
+    g_assert_cmpuint(json_array_get_length(jobj_arr(json_node_get_object(n3), "markers")), ==, 0);
+
+    session_close(s, "test");
+    sessions_shutdown();
+    cfg->data_dir = NULL;
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -157,5 +213,6 @@ int main(int argc, char **argv)
     g_test_add_func("/wire/bad-size", test_bad_size);
     g_test_add_func("/config/device-arg", test_device_arg);
     g_test_add_func("/util/rec", test_rec);
+    g_test_add_func("/sessions/notes", test_session_notes);
     return g_test_run();
 }

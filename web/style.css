@@ -15,7 +15,7 @@
   /* chart palette */
   --c1: #2563eb; --c2: #0d9488; --c3: #d97706; --c4: #9333ea; --c5: #db2777; --c6: #64748b; --c7: #16a34a;
   --backfill: rgba(217, 119, 6, 0.13); --backfill-edge: rgba(217, 119, 6, 0.55);
-  --ev-gc: #9333ea; --ev-pressure: #dc2626; --ev-error: #ea580c; --ev-stall: #b91c1c; --ev-nav: #2563eb; --ev-ws: #0d9488; --ev-heap: #16a34a;
+  --ev-gc: #9333ea; --ev-pressure: #dc2626; --ev-error: #ea580c; --ev-stall: #b91c1c; --ev-nav: #2563eb; --ev-ws: #0d9488; --ev-heap: #16a34a; --ev-note: #4f46e5;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -24,7 +24,7 @@
     --grid: rgba(227, 232, 239, 0.08); --axis: #98a3b3;
     --c1: #60a5fa; --c2: #2dd4bf; --c3: #fbbf24; --c4: #c084fc; --c5: #f472b6; --c6: #94a3b8; --c7: #4ade80;
     --backfill: rgba(251, 191, 36, 0.12); --backfill-edge: rgba(251, 191, 36, 0.5);
-    --ev-gc: #c084fc; --ev-pressure: #f87171; --ev-error: #fb923c; --ev-stall: #f87171; --ev-nav: #60a5fa; --ev-ws: #2dd4bf; --ev-heap: #4ade80;
+    --ev-gc: #c084fc; --ev-pressure: #f87171; --ev-error: #fb923c; --ev-stall: #f87171; --ev-nav: #60a5fa; --ev-ws: #2dd4bf; --ev-heap: #4ade80; --ev-note: #a5b4fc;
   }
 }
 * { box-sizing: border-box; }
@@ -144,3 +144,41 @@ label.check input { width: auto; }
 
 .backfill-badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; color: var(--warn);
   border: 1px solid var(--backfill-edge); background: var(--backfill); white-space: nowrap; }
+
+.sess-title { cursor: text; border-radius: 6px; padding: 2px 4px; margin: -2px -4px; }
+.sess-title:hover { background: var(--panel-2); }
+h1.sess-title input { font: inherit; font-weight: 700; width: min(100%, 36rem); }
+
+.notes-box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin: 0 0 10px; }
+.notes-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.notes-box textarea, .note-editor textarea {
+  width: 100%; resize: vertical; min-height: 4.2em; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+}
+.note-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.note-item { display: flex; gap: 8px; align-items: baseline; font-size: 12px; padding: 4px 6px;
+  border-radius: 6px; cursor: pointer; }
+.note-item:hover { background: var(--panel-2); }
+.note-item .t { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.note-item .txt { overflow-wrap: anywhere; flex: 1; }
+.note-item .mark { width: 8px; height: 8px; border-radius: 50%; background: var(--ev-note); flex: none; }
+
+.place-hint { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); z-index: 12;
+  background: var(--ev-note); color: #fff; padding: 6px 14px; border-radius: 999px; font-size: 13px;
+  box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+body.placing-note .u-over { cursor: crosshair !important; }
+body.placing-note { user-select: none; }
+body.placing-note .note-hit { pointer-events: none; }
+
+.note-layer { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
+.note-hit { position: absolute; top: 0; bottom: 0; width: 12px; margin-left: -6px; pointer-events: auto; cursor: pointer; }
+.note-hit.active { background: color-mix(in srgb, var(--ev-note) 22%, transparent); }
+
+.note-tip { position: fixed; z-index: 20; max-width: 280px; padding: 6px 8px; border-radius: 6px;
+  background: var(--text); color: var(--bg); font-size: 12px; white-space: pre-wrap; pointer-events: none;
+  box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+
+.note-editor { position: fixed; z-index: 21; width: min(360px, calc(100vw - 24px)); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
+.note-ed-time { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+.note-editor .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }

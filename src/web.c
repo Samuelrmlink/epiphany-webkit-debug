@@ -273,18 +273,58 @@ static void api_devices(SoupServerMessage *msg, const char *method, char **parts
 
 static void api_sessions(SoupServerMessage *msg, const char *method, char **parts, int np, GHashTable *query)
 {
-    if (method != SOUP_METHOD_GET) {
-        reply_error(msg, 405, "method not allowed");
-        return;
-    }
+    g_autoptr(GError) err = NULL;
     if (np == 1) {
+        if (method != SOUP_METHOD_GET) {
+            reply_error(msg, 405, "method not allowed");
+            return;
+        }
         g_autoptr(JsonNode) idx = sessions_index_json(query ? g_hash_table_lookup(query, "device") : NULL);
         reply_json(msg, 200, idx);
         return;
     }
     const char *id = parts[1];
+    if (np == 2) {
+        if (method == SOUP_METHOD_GET) {
+            g_autoptr(JsonNode) n = sessions_get_json(id);
+            if (!n)
+                reply_error(msg, 404, "unknown session");
+            else
+                reply_json(msg, 200, n);
+            return;
+        }
+        if (method == SOUP_METHOD_PATCH) {
+            g_autoptr(JsonNode) body = NULL;
+            JsonObject *o = request_object(msg, &body, &err);
+            if (!o) {
+                reply_error(msg, 400, err->message);
+                return;
+            }
+            if (json_object_has_member(o, "title") &&
+                !sessions_set_title(id, jobj_str(o, "title"), &err)) {
+                reply_error(msg, status_for_error(err), err->message);
+                return;
+            }
+            if (json_object_has_member(o, "comment") &&
+                !sessions_set_comment(id, jobj_str(o, "comment"), &err)) {
+                reply_error(msg, status_for_error(err), err->message);
+                return;
+            }
+            g_autoptr(JsonNode) n = sessions_get_json(id);
+            if (!n)
+                reply_error(msg, 404, "unknown session");
+            else
+                reply_json(msg, 200, n);
+            return;
+        }
+        reply_error(msg, 405, "method not allowed");
+        return;
+    }
     if (np == 3 && !strcmp(parts[2], "series")) {
-        g_autoptr(GError) err = NULL;
+        if (method != SOUP_METHOD_GET) {
+            reply_error(msg, 405, "method not allowed");
+            return;
+        }
         char *json = store_series(id, query_num(query, "from", NAN), query_num(query, "to", NAN),
                                   query_num(query, "last", 0),
                                   (int)query_num(query, "points", 1500), NULL, &err);
@@ -295,8 +335,11 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         return;
     }
     if (np == 3 && !strcmp(parts[2], "raw")) {
+        if (method != SOUP_METHOD_GET) {
+            reply_error(msg, 405, "method not allowed");
+            return;
+        }
         g_autofree char *path = sessions_path_for_id(id);
-        g_autoptr(GError) err = NULL;
         GMappedFile *mf = path ? g_mapped_file_new(path, FALSE, &err) : NULL;
         if (!mf) {
             reply_error(msg, 404, "session file not found");
@@ -311,6 +354,56 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         soup_message_body_append_bytes(soup_server_message_get_response_body(msg), bytes);
         g_bytes_unref(bytes);
         soup_server_message_set_status(msg, 200, NULL);
+        return;
+    }
+    if (np == 3 && !strcmp(parts[2], "comments")) {
+        if (method != SOUP_METHOD_POST) {
+            reply_error(msg, 405, "method not allowed");
+            return;
+        }
+        g_autoptr(JsonNode) body = NULL;
+        JsonObject *o = request_object(msg, &body, &err);
+        if (!o) {
+            reply_error(msg, 400, err->message);
+            return;
+        }
+        g_autofree char *mid = NULL;
+        if (!sessions_add_marker(id, jobj_num(o, "at", NAN), jobj_str(o, "text"), &mid, &err)) {
+            reply_error(msg, status_for_error(err), err->message);
+            return;
+        }
+        g_autoptr(JsonNode) n = sessions_get_json(id);
+        reply_json(msg, 201, n);
+        return;
+    }
+    if (np == 4 && !strcmp(parts[2], "comments")) {
+        const char *cid = parts[3];
+        if (method == SOUP_METHOD_PATCH || method == SOUP_METHOD_PUT) {
+            g_autoptr(JsonNode) body = NULL;
+            JsonObject *o = request_object(msg, &body, &err);
+            if (!o) {
+                reply_error(msg, 400, err->message);
+                return;
+            }
+            double at = json_object_has_member(o, "at") ? jobj_num(o, "at", NAN) : NAN;
+            const char *text = json_object_has_member(o, "text") ? jobj_str(o, "text") : NULL;
+            if (!sessions_update_marker(id, cid, at, text, &err)) {
+                reply_error(msg, status_for_error(err), err->message);
+                return;
+            }
+            g_autoptr(JsonNode) n = sessions_get_json(id);
+            reply_json(msg, 200, n);
+            return;
+        }
+        if (method == SOUP_METHOD_DELETE) {
+            if (!sessions_delete_marker(id, cid, &err)) {
+                reply_error(msg, status_for_error(err), err->message);
+                return;
+            }
+            reply_ok(msg);
+            return;
+        }
+        reply_error(msg, 405, "method not allowed");
         return;
     }
     reply_error(msg, 404, "not found");

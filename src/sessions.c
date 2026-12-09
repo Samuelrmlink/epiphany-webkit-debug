@@ -9,12 +9,25 @@
 #include <unistd.h>
 
 typedef struct {
+    char *id;
+    double at;
+    char *text;
+} SessionMarker;
+
+typedef struct {
     char *id, *device, *path, *name, *url, *reason;
+    char *title, *comment; /* user-facing rename and session-wide notes; NULL if unset */
     double start, end;     /* end NAN while live / unknown */
     double last_t;         /* time of the newest record written (live sessions) */
     gint64 peak_mem;       /* -1 unknown */
     gboolean live;
+    GPtrArray *markers;    /* SessionMarker* timestamp comments */
 } IndexEntry;
+
+#define TITLE_MAX 200
+#define COMMENT_MAX 8000
+#define MARKER_TEXT_MAX 2000
+#define MARKERS_MAX 500
 
 struct Session {
     IndexEntry *e;
@@ -27,6 +40,21 @@ static GHashTable *live;       /* Session* set */
 static guint flush_id, fsync_id, index_write_id, retention_id;
 static char *sessions_dir;
 
+static void broadcast_session(const char *event, IndexEntry *e);
+static void schedule_index_write(void);
+
+static void marker_free(SessionMarker *m)
+{
+    g_free(m->id);
+    g_free(m->text);
+    g_free(m);
+}
+
+static GPtrArray *markers_new(void)
+{
+    return g_ptr_array_new_with_free_func((GDestroyNotify)marker_free);
+}
+
 static void entry_free(IndexEntry *e)
 {
     g_free(e->id);
@@ -35,7 +63,37 @@ static void entry_free(IndexEntry *e)
     g_free(e->name);
     g_free(e->url);
     g_free(e->reason);
+    g_free(e->title);
+    g_free(e->comment);
+    if (e->markers)
+        g_ptr_array_unref(e->markers);
     g_free(e);
+}
+
+static char *clip_strip(const char *s, glong max_chars)
+{
+    if (!s)
+        return NULL;
+    char *t = g_strdup(s);
+    g_strstrip(t);
+    if (!*t) {
+        g_free(t);
+        return NULL;
+    }
+    if (g_utf8_validate(t, -1, NULL)) {
+        if (g_utf8_strlen(t, -1) > max_chars)
+            *g_utf8_offset_to_pointer(t, max_chars) = '\0';
+    } else if (strlen(t) > (size_t)max_chars) {
+        t[max_chars] = '\0';
+    }
+    return t;
+}
+
+static char *notes_path(IndexEntry *e)
+{
+    if (g_str_has_suffix(e->path, ".ndjson"))
+        return g_strdup_printf("%.*s.notes.json", (int)(strlen(e->path) - 7), e->path);
+    return g_strconcat(e->path, ".notes.json", NULL);
 }
 
 static JsonNode *entry_json(IndexEntry *e)
@@ -48,6 +106,8 @@ static JsonNode *entry_json(IndexEntry *e)
     S("device", e->device);
     S("name", e->name);
     S("url", e->url);
+    S("title", e->title);
+    S("comment", e->comment);
     D("start", e->start);
     D("end", e->end);
     S("reason", e->live ? "live" : e->reason);
@@ -58,6 +118,17 @@ static JsonNode *entry_json(IndexEntry *e)
         json_builder_add_int_value(b, e->peak_mem);
     else
         json_builder_add_null_value(b);
+    json_builder_set_member_name(b, "markers");
+    json_builder_begin_array(b);
+    for (guint i = 0; e->markers && i < e->markers->len; i++) {
+        SessionMarker *m = e->markers->pdata[i];
+        json_builder_begin_object(b);
+        S("id", m->id);
+        D("at", m->at);
+        S("text", m->text);
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
     g_autofree char *rel = g_path_get_basename(e->path);
     g_autofree char *file = g_build_filename(e->device, rel, NULL);
     S("file", file);
@@ -65,6 +136,225 @@ static JsonNode *entry_json(IndexEntry *e)
 #undef D
     json_builder_end_object(b);
     return json_builder_get_root(b);
+}
+
+JsonNode *sessions_get_json(const char *id)
+{
+    IndexEntry *e = id ? g_hash_table_lookup(index_tbl, id) : NULL;
+    return e ? entry_json(e) : NULL;
+}
+
+static void notes_load(IndexEntry *e)
+{
+    g_autofree char *path = notes_path(e);
+    g_autofree char *text = NULL;
+    if (!g_file_get_contents(path, &text, NULL, NULL) || !text || !*text)
+        return;
+    g_autoptr(JsonNode) n = json_parse_string(text, -1, NULL);
+    if (!n || !JSON_NODE_HOLDS_OBJECT(n))
+        return;
+    JsonObject *o = json_node_get_object(n);
+    const char *title = jobj_str(o, "title");
+    const char *comment = jobj_str(o, "comment");
+    g_free(e->title);
+    g_free(e->comment);
+    e->title = title && *title ? g_strdup(title) : NULL;
+    e->comment = comment && *comment ? g_strdup(comment) : NULL;
+    if (e->markers)
+        g_ptr_array_set_size(e->markers, 0);
+    else
+        e->markers = markers_new();
+    JsonArray *arr = jobj_arr(o, "markers");
+    if (!arr)
+        return;
+    guint nmark = json_array_get_length(arr);
+    if (nmark > MARKERS_MAX)
+        nmark = MARKERS_MAX;
+    for (guint i = 0; i < nmark; i++) {
+        JsonObject *mo = json_array_get_object_element(arr, i);
+        if (!mo)
+            continue;
+        const char *mid = jobj_str(mo, "id");
+        const char *mt = jobj_str(mo, "text");
+        double at = jobj_num(mo, "at", NAN);
+        if (!mid || !*mid || !mt || !isfinite(at))
+            continue;
+        SessionMarker *m = g_new0(SessionMarker, 1);
+        m->id = g_strdup(mid);
+        m->text = g_strdup(mt);
+        m->at = at;
+        g_ptr_array_add(e->markers, m);
+    }
+}
+
+static gboolean notes_save(IndexEntry *e, GError **error)
+{
+    g_autofree char *path = notes_path(e);
+    gboolean empty = !(e->title && *e->title) && !(e->comment && *e->comment) &&
+                     (!e->markers || e->markers->len == 0);
+    if (empty) {
+        if (g_unlink(path) != 0 && errno != ENOENT) {
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno), "cannot remove %s: %s",
+                        path, g_strerror(errno));
+            return FALSE;
+        }
+        return TRUE;
+    }
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    if (e->title && *e->title) {
+        json_builder_set_member_name(b, "title");
+        json_builder_add_string_value(b, e->title);
+    }
+    if (e->comment && *e->comment) {
+        json_builder_set_member_name(b, "comment");
+        json_builder_add_string_value(b, e->comment);
+    }
+    json_builder_set_member_name(b, "markers");
+    json_builder_begin_array(b);
+    for (guint i = 0; e->markers && i < e->markers->len; i++) {
+        SessionMarker *m = e->markers->pdata[i];
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "id");
+        json_builder_add_string_value(b, m->id);
+        json_builder_set_member_name(b, "at");
+        json_builder_add_double_value(b, m->at);
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, m->text);
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+    g_autoptr(JsonNode) n = json_builder_get_root(b);
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_generator_set_pretty(gen, TRUE);
+    json_generator_set_root(gen, n);
+    g_autofree char *text = json_generator_to_data(gen, NULL);
+    return g_file_set_contents(path, text, -1, error);
+}
+
+static IndexEntry *lookup_entry(const char *id, GError **error)
+{
+    IndexEntry *e = id ? g_hash_table_lookup(index_tbl, id) : NULL;
+    if (!e)
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "unknown session");
+    return e;
+}
+
+static gboolean notes_commit(IndexEntry *e, GError **error)
+{
+    if (!notes_save(e, error))
+        return FALSE;
+    broadcast_session("update", e);
+    schedule_index_write();
+    return TRUE;
+}
+
+gboolean sessions_set_title(const char *id, const char *title, GError **error)
+{
+    IndexEntry *e = lookup_entry(id, error);
+    if (!e)
+        return FALSE;
+    g_free(e->title);
+    e->title = clip_strip(title, TITLE_MAX);
+    return notes_commit(e, error);
+}
+
+gboolean sessions_set_comment(const char *id, const char *comment, GError **error)
+{
+    IndexEntry *e = lookup_entry(id, error);
+    if (!e)
+        return FALSE;
+    g_free(e->comment);
+    e->comment = clip_strip(comment, COMMENT_MAX);
+    return notes_commit(e, error);
+}
+
+static SessionMarker *find_marker(IndexEntry *e, const char *mid)
+{
+    if (!e->markers || !mid)
+        return NULL;
+    for (guint i = 0; i < e->markers->len; i++) {
+        SessionMarker *m = e->markers->pdata[i];
+        if (!strcmp(m->id, mid))
+            return m;
+    }
+    return NULL;
+}
+
+gboolean sessions_add_marker(const char *id, double at, const char *text, char **out_id, GError **error)
+{
+    IndexEntry *e = lookup_entry(id, error);
+    if (!e)
+        return FALSE;
+    if (!isfinite(at)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "comment time is invalid");
+        return FALSE;
+    }
+    g_autofree char *t = clip_strip(text, MARKER_TEXT_MAX);
+    if (!t) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "comment text is empty");
+        return FALSE;
+    }
+    if (!e->markers)
+        e->markers = markers_new();
+    if (e->markers->len >= MARKERS_MAX) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "too many timestamp comments on this session");
+        return FALSE;
+    }
+    SessionMarker *m = g_new0(SessionMarker, 1);
+    m->id = g_uuid_string_random();
+    m->at = at;
+    m->text = g_steal_pointer(&t);
+    g_ptr_array_add(e->markers, m);
+    if (out_id)
+        *out_id = g_strdup(m->id);
+    return notes_commit(e, error);
+}
+
+gboolean sessions_update_marker(const char *id, const char *marker_id, double at, const char *text,
+                                GError **error)
+{
+    IndexEntry *e = lookup_entry(id, error);
+    if (!e)
+        return FALSE;
+    SessionMarker *m = find_marker(e, marker_id);
+    if (!m) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no such comment");
+        return FALSE;
+    }
+    if (isfinite(at))
+        m->at = at;
+    if (text) {
+        char *t = clip_strip(text, MARKER_TEXT_MAX);
+        if (!t) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "comment text is empty");
+            return FALSE;
+        }
+        g_free(m->text);
+        m->text = t;
+    }
+    return notes_commit(e, error);
+}
+
+gboolean sessions_delete_marker(const char *id, const char *marker_id, GError **error)
+{
+    IndexEntry *e = lookup_entry(id, error);
+    if (!e)
+        return FALSE;
+    if (!e->markers) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no such comment");
+        return FALSE;
+    }
+    for (guint i = 0; i < e->markers->len; i++) {
+        SessionMarker *m = e->markers->pdata[i];
+        if (strcmp(m->id, marker_id))
+            continue;
+        g_ptr_array_remove_index(e->markers, i);
+        return notes_commit(e, error);
+    }
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no such comment");
+    return FALSE;
 }
 
 static gint cmp_entry_start_desc(gconstpointer a, gconstpointer b)
@@ -225,6 +515,7 @@ static void scan_file(const char *device, const char *path)
     e->start = jobj_num(ho, "t", NAN);
     e->end = NAN;
     e->peak_mem = -1;
+    e->markers = markers_new();
     g_autoptr(JsonNode) l = last ? json_parse_string(last, -1, NULL) : NULL;
     JsonObject *lo = l && JSON_NODE_HOLDS_OBJECT(l) ? json_node_get_object(l) : NULL;
     if (lo && !g_strcmp0(jobj_str(lo, "k"), "end")) {
@@ -235,6 +526,7 @@ static void scan_file(const char *device, const char *path)
         e->end = lo ? jobj_num(lo, "t", e->start) : e->start;
         e->reason = g_strdup("unclean");  /* daemon crashed or was killed */
     }
+    notes_load(e);
     g_hash_table_replace(index_tbl, e->id, e);
 }
 
@@ -314,6 +606,8 @@ static gboolean on_retention(gpointer data)
         if (e->live || !isfinite(e->end) || e->end >= cutoff)
             continue;
         if (g_unlink(e->path) == 0 || errno == ENOENT) {
+            g_autofree char *np = notes_path(e);
+            g_unlink(np);
             store_forget(e->id);
             g_hash_table_iter_remove(&hi);
             n++;
@@ -384,6 +678,7 @@ Session *session_open(const char *device, const char *device_addr, guint64 conn_
     e->last_t = t;
     e->peak_mem = 0;
     e->live = TRUE;
+    e->markers = markers_new();
 
     Session *s = g_new0(Session, 1);
     s->e = e;
