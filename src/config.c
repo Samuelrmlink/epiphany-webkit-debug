@@ -11,7 +11,8 @@ static Config config_storage;
 Config *cfg = &config_storage;
 
 /* CLI values (sentinels: NULL / -1 / FALSE = not given) */
-static char *o_config, *o_bind, *o_data_dir, *o_target_match, *o_pidfile, *o_log_level, *o_auth;
+static char *o_config, *o_bind, *o_data_dir, *o_target_match, *o_pidfile, *o_log_level, *o_auth,
+            *o_web_dir;
 static char **o_devices;
 static int o_http_port = -1, o_max_backoff = -1, o_stall = -1, o_ping = -1, o_retention = -1,
            o_connect_timeout = -1, o_cache_mb = -1;
@@ -54,6 +55,8 @@ static GOptionEntry entries[] = {
     { "pidfile", 0, 0, G_OPTION_ARG_FILENAME, &o_pidfile, "Write PID to FILE", "FILE" },
     { "log-level", 'l', 0, G_OPTION_ARG_STRING, &o_log_level, "error|warning|message|info|debug (default message)", "LVL" },
     { "auth-token", 0, 0, G_OPTION_ARG_STRING, &o_auth, "Require this token for the web UI/API", "TOKEN" },
+    { "web-dir", 0, 0, G_OPTION_ARG_FILENAME, &o_web_dir,
+      "Serve the web UI from DIR (falls back to the bundled copy)", "DIR" },
     { "version", 'V', 0, G_OPTION_ARG_NONE, &o_version, "Print version and exit", NULL },
     { NULL }
 };
@@ -175,6 +178,8 @@ gboolean config_parse(int *argc, char ***argv, GError **error)
     cfg->auth_token = o_auth ? g_strdup(o_auth) : kf_str(kf, "auth-token", NULL);
     if (cfg->auth_token && !*cfg->auth_token)
         g_clear_pointer(&cfg->auth_token, g_free);
+    g_autofree char *wd = o_web_dir ? g_strdup(o_web_dir) : kf_str(kf, "web-dir", NULL);
+    cfg->web_dir = (wd && *wd) ? g_canonicalize_filename(wd, NULL) : NULL;
     cfg->cli_devices = g_strdupv(o_devices);
 
     if (cfg->http_port <= 0 || cfg->http_port > 65535) {

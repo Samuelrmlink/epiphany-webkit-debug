@@ -10,7 +10,8 @@ Type=simple
 # (e.g. `systemctl edit epiphany-webkit-debug` -> [Service] Environment=OPTIONS=--log-level=info)
 Environment=OPTIONS=
 ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/epiphany-webkit-debug --config @CMAKE_INSTALL_FULL_SYSCONFDIR@/epiphany-webkit-debug/epiphany-webkit-debug.conf $OPTIONS
-ExecReload=/bin/kill -HUP $MAINPID
+# USR2: pause inspectors, re-exec the binary (picks up a replaced program), resume recording.
+ExecReload=/bin/kill -USR2 $MAINPID
 User=epiphany-webkit-debug
 Group=epiphany-webkit-debug
 # Data lives in /var/lib/epiphany-webkit-debug (passed to epiphany-webkit-debug as $STATE_DIRECTORY)

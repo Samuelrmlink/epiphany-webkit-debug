@@ -2,8 +2,11 @@
 #include "ewd.h"
 
 #include <libsoup/soup.h>
+#include <errno.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static SoupServer *server;
 /* One per /ws connection. `sub` is the session whose records are streamed to it. Pending
@@ -163,8 +166,23 @@ static void static_handler(SoupServer *srv, SoupServerMessage *msg, const char *
         reply_error(msg, 404, "not found");
         return;
     }
-    g_autofree char *rpath = g_strconcat("/ewd/web", path, NULL);
-    GBytes *bytes = g_resources_lookup_data(rpath, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+    GBytes *bytes = NULL;
+    if (cfg->web_dir && *cfg->web_dir) {
+        const char *rel = path[0] == '/' ? path + 1 : path;
+        g_autofree char *fp = g_build_filename(cfg->web_dir, rel, NULL);
+        g_autofree char *canon = g_canonicalize_filename(fp, NULL);
+        g_autofree char *root = g_strdup_printf("%s/", cfg->web_dir);
+        if (g_str_has_prefix(canon, root) && g_file_test(canon, G_FILE_TEST_IS_REGULAR)) {
+            gchar *data = NULL;
+            gsize len = 0;
+            if (g_file_get_contents(canon, &data, &len, NULL))
+                bytes = g_bytes_new_take(data, len);
+        }
+    }
+    if (!bytes) {
+        g_autofree char *rpath = g_strconcat("/ewd/web", path, NULL);
+        bytes = g_resources_lookup_data(rpath, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+    }
     if (!bytes) {
         reply_error(msg, 404, "not found");
         return;
@@ -452,6 +470,13 @@ static void api_handler(SoupServer *srv, SoupServerMessage *msg, const char *pat
         api_devices(msg, method, parts, np);
     } else if (!strcmp(parts[0], "sessions")) {
         api_sessions(msg, method, parts, np, query);
+    } else if (!strcmp(parts[0], "reload") && np == 1) {
+        if (method != SOUP_METHOD_POST) {
+            reply_error(msg, 405, "method not allowed");
+        } else {
+            reply_ok(msg);
+            ewd_request_reload();
+        }
     } else {
         reply_error(msg, 404, "not found");
     }
@@ -664,6 +689,11 @@ static void on_ws_message(SoupWebsocketConnection *c, gint type, GBytes *message
         ws_reply(c, rid, TRUE, NULL);
         return;
     }
+    if (!g_strcmp0(cmd, "reload")) {
+        ws_reply(c, rid, TRUE, NULL);
+        ewd_request_reload();
+        return;
+    }
     if (!g_strcmp0(cmd, "stop-session") || !g_strcmp0(cmd, "restart-session")) {
         const char *sid = jobj_str(o, "session");
         Device *sd = d;
@@ -750,9 +780,58 @@ gboolean web_start(GError **error)
     g_autoptr(GSocketAddress) sa = g_inet_socket_address_new(ia, cfg->http_port);
     if (!soup_server_listen(server, sa, 0, error))
         return FALSE;
-    g_message("web UI on http://%s:%d/%s", cfg->bind, cfg->http_port, cfg->auth_token ? "?token=..." : "");
+    g_message("web UI on http://%s:%d/%s%s%s", cfg->bind, cfg->http_port,
+              cfg->auth_token ? "?token=..." : "",
+              cfg->web_dir ? ", files from " : "", cfg->web_dir ? cfg->web_dir : "");
     status_periodic_id = g_timeout_add_seconds(2, periodic_status, NULL);
     return TRUE;
+}
+
+static char *reload_exe;
+static char **reload_argv;
+static guint reload_id;
+
+void ewd_reload_init(int argc, char **argv)
+{
+    reload_argv = g_new0(char *, (gsize)argc + 1);
+    for (int i = 0; i < argc; i++)
+        reload_argv[i] = g_strdup(argv[i]);
+    char buf[4096];
+    gssize n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        char *del = strstr(buf, " (deleted)");
+        if (del)
+            *del = '\0';
+        reload_exe = g_strdup(buf);
+    } else {
+        reload_exe = realpath(argv[0], NULL);
+        if (!reload_exe)
+            reload_exe = g_strdup(argv[0]);
+    }
+}
+
+static gboolean do_reload(gpointer data)
+{
+    reload_id = 0;
+    g_message("reload: releasing inspectors and re-exec %s", reload_exe);
+    GList *list = devmgr_devices();
+    for (GList *l = list; l; l = l->next)
+        device_shutdown(l->data, "reload");
+    g_list_free(list);
+    web_stop();
+    execv(reload_exe, reload_argv);
+    g_critical("execv(%s): %s", reload_exe, g_strerror(errno));
+    _exit(127);
+    return G_SOURCE_REMOVE;
+}
+
+void ewd_request_reload(void)
+{
+    if (reload_id)
+        return;
+    g_message("reload requested");
+    reload_id = g_idle_add(do_reload, NULL);
 }
 
 void web_stop(void)

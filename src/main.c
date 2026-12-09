@@ -32,6 +32,12 @@ static gboolean on_usr1(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean on_usr2(gpointer data)
+{
+    ewd_request_reload();
+    return G_SOURCE_CONTINUE;
+}
+
 static void daemonize(void)
 {
     pid_t pid = fork();
@@ -89,6 +95,7 @@ static gboolean write_pidfile(GError **error)
 int main(int argc, char **argv)
 {
     g_autoptr(GError) err = NULL;
+    ewd_reload_init(argc, argv);
     if (!config_parse(&argc, &argv, &err)) {
         g_printerr("epiphany-webkit-debug: %s\n", err->message);
         g_printerr("Try 'epiphany-webkit-debug --help'.\n");
@@ -126,6 +133,7 @@ int main(int argc, char **argv)
     g_unix_signal_add(SIGINT, on_quit, "SIGINT");
     g_unix_signal_add(SIGHUP, on_hup, NULL);
     g_unix_signal_add(SIGUSR1, on_usr1, NULL);
+    g_unix_signal_add(SIGUSR2, on_usr2, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     g_main_loop_run(loop);

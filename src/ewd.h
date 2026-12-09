@@ -53,6 +53,7 @@ typedef struct {
     char *pidfile;
     char *log_level;
     char *auth_token;
+    char *web_dir;         /* serve UI from this directory (GResource fallback); NULL = bundled only */
 } Config;
 
 extern Config *cfg;
@@ -222,3 +223,7 @@ void web_stop(void);
 void web_broadcast(const char *json);          /* to all /ws clients */
 void web_broadcast_record(const char *device, const char *session, const char *rec_json);
 void web_schedule_status(void);                /* coalesced status push */
+
+/* Pause inspectors, then re-exec this binary (SIGUSR2, POST /api/reload). */
+void ewd_reload_init(int argc, char **argv);
+void ewd_request_reload(void);

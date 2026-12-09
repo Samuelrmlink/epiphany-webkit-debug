@@ -73,12 +73,16 @@ the REST API). Those are persisted in `<data-dir>/devices.json` and restored on 
 | `--auto-resume MIN` | 0 (never) | after a Pause, resume recording automatically after MIN minutes |
 | `--start-paused` | off | start with all devices paused (one-off) |
 | `--auth-token T` | none | require `?token=T` (sets a cookie) or `Authorization: Bearer T` |
+| `--web-dir DIR` | bundled | serve the web UI from DIR (missing files fall back to the copy in the binary) |
 | `--daemonize`, `--pidfile F` | off | classic double-fork daemon (logs to syslog) |
 | `-l, --log-level` | message | error, warning, message, info, debug |
 
 Signals: `SIGTERM`/`SIGINT` close all sessions cleanly; `SIGHUP` re-reads the `[device:*]`
 sections of the config file (added devices start, removed ones stop, changed ones restart);
-`SIGUSR1` pauses all devices, or resumes them if they are all paused.
+`SIGUSR1` pauses all devices, or resumes them if they are all paused;
+`SIGUSR2` **reloads** the daemon: it releases every inspector, re-execs the binary (so a
+replaced program is picked up), and recording starts again. The same reload is
+**Reload** in the UI and `POST /api/reload`.
 
 ## Install as a service
 
@@ -111,7 +115,7 @@ sudo firewall-cmd --permanent --add-port=9480/tcp && sudo firewall-cmd --reload
 journalctl -u epiphany-webkit-debug -f
 ```
 
-`systemctl reload epiphany-webkit-debug` sends SIGHUP. Data goes to `/var/lib/epiphany-webkit-debug`.
+`systemctl reload epiphany-webkit-debug` sends SIGUSR2 (pause inspectors, re-exec). `kill -HUP` still re-reads device sections only. Data goes to `/var/lib/epiphany-webkit-debug`.
 
 **SysV init** (for systems without systemd): `/etc/rc.d/init.d/epiphany-webkit-debug {start|stop|restart|reload|status|pause}`.
 It runs `epiphany-webkit-debug --daemonize` as user `epiphany-webkit-debug` (pidfile `/run/epiphany-webkit-debug/epiphany-webkit-debug.pid`, data
@@ -163,8 +167,10 @@ attached"*, and epiphany-webkit-debug keeps retrying with backoff.
   closes a live recording if needed and starts a new session on that device; if the
   device is paused it resumes recording. Pause on the device card still releases the
   inspector for Epiphany.
+  **Reload** (top bar) pauses every inspector, re-execs the daemon, then recording
+  resumes. Use it after replacing the binary; it does not run `install.sh`.
   Possible end reasons are `disconnect`, `target-closed` (web process exited or crashed),
-  `stall`, `paused`, `stopped`, `restarted`, `shutdown`, `removed`, `reconfigured`, and `unclean` (epiphany-webkit-debug itself was
+  `stall`, `paused`, `stopped`, `restarted`, `reload`, `shutdown`, `removed`, `reconfigured`, and `unclean` (epiphany-webkit-debug itself was
   killed).
 * **Charts**: memory (stacked by category), CPU (total and busiest threads), main-thread
   latency, WebSocket rates, and JS busy time. Cursors and zoom are synchronized across all
@@ -229,6 +235,7 @@ private resident memory; `jit` and `page` are always 0 there.
 
 | | |
 |---|---|
+| `POST /api/reload` | pause inspectors, re-exec the daemon, resume recording |
 | `GET /api/status` | all devices with state, capabilities, targets and current values |
 | `GET /api/devices` · `POST /api/devices` `{name?,host,port?,target_match?,auto_record?,auto_resume?}` | list / add a runtime device |
 | `PATCH /api/devices/NAME` `{host?,port?,target_match?,enabled?,auto_record?,auto_resume?}` · `DELETE /api/devices/NAME` | edit / remove a runtime device |
@@ -241,7 +248,7 @@ private resident memory; `jit` and `page` are always 0 there.
 | `PATCH /api/sessions/ID/comments/CID` `{at?,text?}` · `DELETE …/CID` | edit or remove a timestamp comment |
 | `GET /api/sessions/ID/series?from=&to=&last=&points=` | downsampled series and events for a range |
 | `GET /api/sessions/ID/raw` | the NDJSON file |
-| `WS /ws` | server pushes `status`, `session` (start/end/update) and `tick` (session has new data) to every client. `session` `update` is sent when notes change. Client sends `{cmd:"subscribe",session}` → `{type:"subscribed",live,start,last}`, after which every record of that session arrives as `{type:"rec",rec}` as it is written; `{cmd:"history",session,from,to,points,threads?,req}` → `{type:"history",req,data}` (same shape as `/series`) for anything up to `last`. Also `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?,minutes?}`, `{cmd:"stop-session"\|"restart-session",session,device?}`, `{cmd:"pause-all"\|"resume-all"}` |
+| `WS /ws` | server pushes `status`, `session` (start/end/update) and `tick` (session has new data) to every client. `session` `update` is sent when notes change. Client sends `{cmd:"subscribe",session}` → `{type:"subscribed",live,start,last}`, after which every record of that session arrives as `{type:"rec",rec}` as it is written; `{cmd:"history",session,from,to,points,threads?,req}` → `{type:"history",req,data}` (same shape as `/series`) for anything up to `last`. Also `{cmd:"pause"\|"resume"\|"gc"\|"heap-snapshot",device,session?,minutes?}`, `{cmd:"stop-session"\|"restart-session",session,device?}`, `{cmd:"pause-all"\|"resume-all"\|"reload"}` |
 
 ## How it works
 

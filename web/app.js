@@ -1456,6 +1456,14 @@ function setupControls() {
   };
   $('#pauseAll').onclick = () => wsSend({ cmd: 'pause-all' });
   $('#resumeAll').onclick = () => wsSend({ cmd: 'resume-all' });
+  $('#reloadBtn').onclick = async () => {
+    if (!confirm('Pause inspectors, reload the daemon, then start recording again? Live sessions will end with reason “reload”.'))
+      return;
+    try {
+      await api('/api/reload', { method: 'POST' });
+      toast('Reloading daemon…');
+    } catch (e) { toast(e.message); }
+  };
   $('#sessFilter').onchange = renderSessions;
 
   const ro = new ResizeObserver(() => {

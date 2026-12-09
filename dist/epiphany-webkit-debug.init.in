@@ -79,9 +79,9 @@ stop() {
 }
 
 reload() {
-    echo -n $"Reloading $prog configuration: "
+    echo -n $"Reloading $prog: "
     if is_running; then
-        kill -HUP "$(cat "$pidfile")" && echo "OK"
+        kill -USR2 "$(cat "$pidfile")" && echo "OK"
     else
         echo "not running"
         return 7
