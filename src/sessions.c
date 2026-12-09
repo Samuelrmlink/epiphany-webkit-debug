@@ -27,7 +27,6 @@ typedef struct {
 #define TITLE_MAX 200
 #define COMMENT_MAX 8000
 #define MARKER_TEXT_MAX 2000
-#define MARKERS_MAX 500
 
 struct Session {
     IndexEntry *e;
@@ -168,8 +167,6 @@ static void notes_load(IndexEntry *e)
     if (!arr)
         return;
     guint nmark = json_array_get_length(arr);
-    if (nmark > MARKERS_MAX)
-        nmark = MARKERS_MAX;
     for (guint i = 0; i < nmark; i++) {
         JsonObject *mo = json_array_get_object_element(arr, i);
         if (!mo)
@@ -298,10 +295,6 @@ gboolean sessions_add_marker(const char *id, double at, const char *text, char *
     }
     if (!e->markers)
         e->markers = markers_new();
-    if (e->markers->len >= MARKERS_MAX) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "too many timestamp comments on this session");
-        return FALSE;
-    }
     SessionMarker *m = g_new0(SessionMarker, 1);
     m->id = g_uuid_string_random();
     m->at = at;

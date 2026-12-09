@@ -163,13 +163,15 @@ static void test_session_notes(void)
     g_autofree char *mid = NULL;
     g_assert_true(sessions_add_marker(id, 1700000000.25, "  tapped  ", &mid, NULL));
     g_assert_nonnull(mid);
+    for (int i = 0; i < 8; i++)
+        g_assert_true(sessions_add_marker(id, 1700000000.25 + i + 1, "n", NULL, NULL));
 
     g_autoptr(JsonNode) n = sessions_get_json(id);
     JsonObject *o = json_node_get_object(n);
     g_assert_cmpstr(jobj_str(o, "title"), ==, "Radio spike");
     g_assert_cmpstr(jobj_str(o, "comment"), ==, "looked at memory");
     JsonArray *ms = jobj_arr(o, "markers");
-    g_assert_cmpuint(json_array_get_length(ms), ==, 1);
+    g_assert_cmpuint(json_array_get_length(ms), ==, 9);
     JsonObject *m = json_array_get_object_element(ms, 0);
     g_assert_cmpstr(jobj_str(m, "id"), ==, mid);
     g_assert_cmpstr(jobj_str(m, "text"), ==, "tapped");
@@ -197,7 +199,7 @@ static void test_session_notes(void)
 
     g_assert_true(sessions_delete_marker(id, mid, NULL));
     g_autoptr(JsonNode) n3 = sessions_get_json(id);
-    g_assert_cmpuint(json_array_get_length(jobj_arr(json_node_get_object(n3), "markers")), ==, 0);
+    g_assert_cmpuint(json_array_get_length(jobj_arr(json_node_get_object(n3), "markers")), ==, 8);
 
     session_close(s, "test");
     sessions_shutdown();

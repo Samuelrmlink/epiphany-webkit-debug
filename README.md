@@ -152,10 +152,12 @@ attached"*, and epiphany-webkit-debug keeps retrying with backoff.
   Click a page to open its live session.
 * **Sessions**: every session, newest first, with duration, end reason and peak memory.
   Click the session title to **rename** it. Session-wide notes sit above the charts.
-  **Add note**, then click a chart, to drop a timestamp comment (indigo dashed vertical
-  line on every graph). Hover the line to read it; click it to edit. Move uses
-  “Move on chart…” and another click — notes are not drag-movable, so they cannot
-  shift by accident.
+  **Add note** (or **Alt**+click a chart) drops a timestamp comment at that time —
+  zoom in first for a precise point, then click as many times as you need (Esc
+  ends place mode). Hover the line to read it; click it to edit the text or the
+  exact time. **Move on chart…** and another click relocates it. Notes are not
+  drag-movable, so they cannot shift by accident. There is no cap on how many
+  timestamp comments a session can hold.
   Possible end reasons are `disconnect`, `target-closed` (web process exited or crashed),
   `stall`, `paused`, `shutdown`, `removed`, `reconfigured`, and `unclean` (epiphany-webkit-debug itself was
   killed).

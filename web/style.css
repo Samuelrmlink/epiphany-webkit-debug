@@ -155,7 +155,8 @@ h1.sess-title input { font: inherit; font-weight: 700; width: min(100%, 36rem); 
   width: 100%; resize: vertical; min-height: 4.2em; background: var(--panel-2); color: var(--text);
   border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
 }
-.note-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.note-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; max-height: 220px; overflow: auto; }
+#addNoteBtn.on { background: var(--ev-note); color: #fff; border-color: var(--ev-note); }
 .note-item { display: flex; gap: 8px; align-items: baseline; font-size: 12px; padding: 4px 6px;
   border-radius: 6px; cursor: pointer; }
 .note-item:hover { background: var(--panel-2); }
@@ -173,6 +174,8 @@ body.placing-note .note-hit { pointer-events: none; }
 .note-layer { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
 .note-hit { position: absolute; top: 0; bottom: 0; width: 12px; margin-left: -6px; pointer-events: auto; cursor: pointer; }
 .note-hit.active { background: color-mix(in srgb, var(--ev-note) 22%, transparent); }
+.note-preview { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--ev-note);
+  pointer-events: none; opacity: .55; margin-left: 0; }
 
 .note-tip { position: fixed; z-index: 20; max-width: 280px; padding: 6px 8px; border-radius: 6px;
   background: var(--text); color: var(--bg); font-size: 12px; white-space: pre-wrap; pointer-events: none;
@@ -180,5 +183,5 @@ body.placing-note .note-hit { pointer-events: none; }
 
 .note-editor { position: fixed; z-index: 21; width: min(360px, calc(100vw - 24px)); background: var(--panel);
   border: 1px solid var(--border); border-radius: 10px; padding: 12px; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
-.note-ed-time { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+.note-ed-time { font-size: 12px; font-variant-numeric: tabular-nums; width: 100%; margin-bottom: 8px; }
 .note-editor .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
