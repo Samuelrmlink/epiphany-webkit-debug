@@ -26,7 +26,9 @@ OPTIONS=""
 
 # Overrides (user, datadir, OPTIONS) may be placed here:
 [ -e /etc/sysconfig/epiphany-webkit-debug ] && . /etc/sysconfig/epiphany-webkit-debug
+[ -e /etc/default/epiphany-webkit-debug ] && . /etc/default/epiphany-webkit-debug
 
+HAVE_FUNCTIONS=""
 if [ -e /etc/rc.d/init.d/functions ]; then
     . /etc/rc.d/init.d/functions
     HAVE_FUNCTIONS=1

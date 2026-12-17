@@ -1,0 +1,42 @@
+#!/bin/sh
+set -e
+
+USER=epiphany-webkit-debug
+DATA_DIR=/var/lib/epiphany-webkit-debug
+CONF=/etc/epiphany-webkit-debug/epiphany-webkit-debug.conf
+
+case "$1" in
+    configure)
+        if ! id "$USER" >/dev/null 2>&1; then
+            if command -v systemd-sysusers >/dev/null 2>&1 && [ -f /usr/lib/sysusers.d/epiphany-webkit-debug.conf ]; then
+                systemd-sysusers /usr/lib/sysusers.d/epiphany-webkit-debug.conf
+            elif command -v systemd-sysusers >/dev/null 2>&1 && [ -f /etc/sysusers.d/epiphany-webkit-debug.conf ]; then
+                systemd-sysusers /etc/sysusers.d/epiphany-webkit-debug.conf
+            else
+                nologin=/usr/sbin/nologin
+                [ -x "$nologin" ] || nologin=/sbin/nologin
+                useradd --system --user-group --home-dir "$DATA_DIR" --no-create-home \
+                    --shell "$nologin" --comment "epiphany-webkit-debug WebKit inspector monitor" "$USER"
+            fi
+        fi
+
+        install -d -m 0750 -o "$USER" -g "$USER" "$DATA_DIR"
+        if [ -f "$CONF" ]; then
+            chown "root:$USER" "$CONF"
+            chmod 0640 "$CONF"
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            if [ -z "$2" ]; then
+                systemctl enable --now epiphany-webkit-debug.service >/dev/null 2>&1 || true
+            else
+                systemctl try-restart epiphany-webkit-debug.service >/dev/null 2>&1 || true
+            fi
+        elif [ -x /etc/init.d/epiphany-webkit-debug ] && command -v update-rc.d >/dev/null 2>&1; then
+            update-rc.d epiphany-webkit-debug defaults >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

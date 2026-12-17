@@ -1,8 +1,8 @@
 # epiphany-webkit-debug — WebKit remote-inspector monitor
 
 `epiphany-webkit-debug` is a small Linux daemon (C, GLib/libsoup) that attaches to the **WebKit remote
-inspector** of one or more devices — e.g. the WPE/WebKitGTK browser inside a Garmin GPSMAP
-9x22 MFD with debug mode enabled — and records, over long periods:
+inspector** of one or more WPE/WebKitGTK targets with remote debugging enabled (`WEBKIT_INSPECTOR_SERVER`)
+and records, over long periods:
 
 * **memory** by category (JavaScript heap, JIT, images, layers, page, other) every 500 ms
 * **CPU** usage, total and per thread, every 500 ms
@@ -22,13 +22,35 @@ device is required.
 
 ---
 
-## Build (Rocky Linux / RHEL 10)
+## Build
+
+**Ubuntu 22.04 / 24.04+**
 
 ```sh
-sudo dnf install gcc cmake ninja-build glib2-devel libsoup3-devel json-glib-devel
+sudo apt-get update
+sudo apt-get install -y gcc cmake ninja-build pkg-config libglib2.0-dev libsoup-3.0-dev libjson-glib-dev
 cmake -S . -B build -G Ninja
 ninja -C build
-ctest --test-dir build          # unit tests (wire framing, parsing)
+ninja -C build test             # unit tests (wire framing, parsing)
+```
+
+**Ubuntu 20.04 LTS**
+
+```sh
+sudo apt-get update
+sudo apt-get install -y gcc cmake ninja-build pkg-config libglib2.0-dev libsoup2.4-dev libjson-glib-dev
+cmake -S . -B build -G Ninja
+ninja -C build
+ninja -C build test             # unit tests (wire framing, parsing)
+```
+
+**Rocky Linux / RHEL 10**
+
+```sh
+sudo dnf install gcc cmake ninja-build pkgconf-pkg-config glib2-devel libsoup3-devel json-glib-devel
+cmake -S . -B build -G Ninja
+ninja -C build
+ninja -C build test             # unit tests (wire framing, parsing)
 ```
 
 The web UI (including the vendored [uPlot](https://github.com/leeoniya/uPlot) chart library,
@@ -41,7 +63,7 @@ MIT) is compiled into the binary, so it needs no internet access.
 ./build/epiphany-webkit-debug --device 192.168.1.50
 
 # several devices, named, with a non-default inspector port
-./build/epiphany-webkit-debug -d helm=192.168.1.50 -d flybridge=192.168.1.51:9333 --http-port 9480
+./build/epiphany-webkit-debug -d dev1=192.168.1.50 -d dev2=192.168.1.51:9333 --http-port 9480
 
 # then open  http://<this-host>:9480/
 ```
@@ -88,39 +110,68 @@ replaced program is picked up), and recording starts again. The same reload is
 
 ```sh
 ./install.sh              # build, install to /usr/local, create the epiphany-webkit-debug user, register the
-                          # service, enable it at boot, start it and open the port in firewalld
+                          # service, enable it at boot, start it and open the port in firewalld/ufw
 ./uninstall.sh            # stop + disable + unregister the service and remove the program;
                           # keeps /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf, /var/lib/epiphany-webkit-debug and the epiphany-webkit-debug user
 ./uninstall.sh --purge    # ...and delete the config, all recorded sessions and the user
 ```
 
 Run them as your normal user; they build unprivileged and use `sudo` for the rest.
-`install.sh` uses systemd when it is running, otherwise SysV (`chkconfig`). Re-running it upgrades in
+`install.sh` uses systemd when it is running, otherwise SysV (`chkconfig` or `update-rc.d`). Re-running it upgrades in
 place: the service is stopped, replaced and restarted, and the config and data are kept. Options:
 `--prefix DIR`, `--init systemd|sysv`, `--no-enable`, `--no-start`, `--no-firewall`, `--no-build`;
 both scripts take `--dry-run` to print what they would do. `uninstall.sh` only closes a firewall port
 that `install.sh` opened.
 
-Manual equivalent:
+### Building a `.deb` package (Ubuntu 20.04 / 22.04 / 24.04+)
+
+```sh
+sudo apt-get install -y dpkg-dev file   # in addition to the build dependencies above
+cmake -S . -B build-deb -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
+ninja -C build-deb
+(cd build-deb && cpack -G DEB)
+sudo apt-get install ./build-deb/epiphany-webkit-debug_*.deb
+```
+
+On install, the package creates the `epiphany-webkit-debug` user and `/var/lib/epiphany-webkit-debug`,
+installs the systemd unit in `/usr/lib/systemd/system`, and enables/starts the service. If `ufw` is
+enabled, allow the port with `sudo ufw allow 9480/tcp`. Remove with `sudo apt-get remove epiphany-webkit-debug`
+(keeps config and data) or `sudo apt-get purge epiphany-webkit-debug` (deletes config, data and user).
+
+To build a self-contained offline bundle (`.deb` + all transitive runtime dependency `.deb`s + an
+offline `install.sh`) for Ubuntu 20.04 (or `22.04` / `24.04`) using `podman` or `docker`:
+
+```sh
+./dist/build-deb-bundle.sh --ubuntu 20.04   # outputs ./build-ubuntu-20.04-deb/
+```
+
+Copy the resulting directory to the target Ubuntu machine and run `./install.sh` (works without
+internet access).
+
+### Manual equivalent
 
 ```sh
 sudo cmake --install build      # /usr/local/bin/epiphany-webkit-debug, /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf (kept if it exists),
-                                # /etc/systemd/system/epiphany-webkit-debug.service, /etc/rc.d/init.d/epiphany-webkit-debug,
+                                # /etc/systemd/system/epiphany-webkit-debug.service, /etc/init.d/epiphany-webkit-debug (or /etc/rc.d/init.d/...),
                                 # /etc/sysusers.d/epiphany-webkit-debug.conf
 sudo systemd-sysusers           # creates the 'epiphany-webkit-debug' system user
 sudoedit /etc/epiphany-webkit-debug/epiphany-webkit-debug.conf   # add [device:NAME] sections
 sudo systemctl daemon-reload
 sudo systemctl enable --now epiphany-webkit-debug
-sudo firewall-cmd --permanent --add-port=9480/tcp && sudo firewall-cmd --reload
+# Firewall (ufw on Ubuntu, firewalld on Rocky/RHEL):
+sudo ufw allow 9480/tcp
+# or: sudo firewall-cmd --permanent --add-port=9480/tcp && sudo firewall-cmd --reload
 journalctl -u epiphany-webkit-debug -f
 ```
 
 `systemctl reload epiphany-webkit-debug` sends SIGUSR2 (pause inspectors, re-exec). `kill -HUP` still re-reads device sections only. Data goes to `/var/lib/epiphany-webkit-debug`.
 
-**SysV init** (for systems without systemd): `/etc/rc.d/init.d/epiphany-webkit-debug {start|stop|restart|reload|status|pause}`.
+**SysV init** (for systems without systemd): `/etc/init.d/epiphany-webkit-debug {start|stop|restart|reload|status|pause}`
+(or `/etc/rc.d/init.d/epiphany-webkit-debug` on RHEL/Rocky).
 It runs `epiphany-webkit-debug --daemonize` as user `epiphany-webkit-debug` (pidfile `/run/epiphany-webkit-debug/epiphany-webkit-debug.pid`, data
-`/var/lib/epiphany-webkit-debug`). Extra options go in `OPTIONS` in `/etc/sysconfig/epiphany-webkit-debug`. Enable it with
-`chkconfig --add epiphany-webkit-debug`.
+`/var/lib/epiphany-webkit-debug`). Extra options go in `OPTIONS` in `/etc/default/epiphany-webkit-debug`
+(or `/etc/sysconfig/epiphany-webkit-debug`). Enable it with `update-rc.d epiphany-webkit-debug defaults`
+(or `chkconfig --add epiphany-webkit-debug`).
 
 ## Using it alongside Epiphany
 
@@ -211,7 +262,7 @@ Each line is one JSON object, with `k` = kind and `t` = UNIX time (seconds, ms p
 which epiphany-webkit-debug received the data:
 
 ```json
-{"k":"session","t":…,"v":1,"id":"helm_20261207T153547Z_1-1","device":"helm","addr":"192.168.1.50:9222","name":"…","url":"…","caps":[…]}
+{"k":"session","t":…,"v":1,"id":"dev1_20261207T153547Z_1-1","device":"dev1","addr":"192.168.1.50:9222","name":"…","url":"…","caps":[…]}
 {"k":"mem","t":…,"js":8200358,"jit":0,"images":12010000,"layers":4000000,"page":0,"other":48002000,"total":72212358}
 {"k":"cpu","t":…,"usage":30.09,"threads":[{"n":"Main Thread","u":18.81,"type":"main"},…]}
 {"k":"lat","t":…,"ms":0.56}

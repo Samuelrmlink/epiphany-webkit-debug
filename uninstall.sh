@@ -58,11 +58,12 @@ if [ $PURGE = 1 ] && [ $YES = 0 ] && [ $DRY_RUN = 0 ]; then
 fi
 
 # What install.sh recorded (fall back to sensible defaults if it is missing).
-PREFIX=/usr/local; INIT=""; FW_PORT=""
+PREFIX=/usr/local; INIT=""; FW_PORT=""; FW_BACKEND=""
 if [ -f "$STATE_FILE" ]; then
     PREFIX=$(sed -n 's/^PREFIX=//p' "$STATE_FILE"); PREFIX=${PREFIX:-/usr/local}
     INIT=$(sed -n 's/^INIT=//p' "$STATE_FILE")
     FW_PORT=$(sed -n 's/^FW_PORT=//p' "$STATE_FILE")
+    FW_BACKEND=$(sed -n 's/^FW_BACKEND=//p' "$STATE_FILE")
 fi
 
 # ---- stop, disable and unregister both kinds of service (whichever exist) --------
@@ -73,9 +74,16 @@ if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
         run systemctl disable --now epiphany-webkit-debug || true
     fi
 fi
-if [ -x $SYSCONF/rc.d/init.d/epiphany-webkit-debug ]; then
+INIT_SCRIPT=""
+for cand in "$SYSCONF/rc.d/init.d/epiphany-webkit-debug" "$SYSCONF/init.d/epiphany-webkit-debug"; do
+    if [ -x "$cand" ]; then
+        INIT_SCRIPT="$cand"
+        break
+    fi
+done
+if [ -n "$INIT_SCRIPT" ]; then
     if [ "$INIT" = sysv ] || ! [ -d /run/systemd/system ]; then
-        run $SYSCONF/rc.d/init.d/epiphany-webkit-debug stop || true
+        run "$INIT_SCRIPT" stop || true
     fi
     if command -v chkconfig >/dev/null; then
         chkconfig --list epiphany-webkit-debug >/dev/null 2>&1 && run chkconfig --del epiphany-webkit-debug || true
@@ -101,8 +109,11 @@ else
     warn "no install manifest found; removing the default locations under $PREFIX"
     FILES=("$PREFIX/bin/epiphany-webkit-debug"
            "$SYSCONF/systemd/system/epiphany-webkit-debug.service"
+           "/usr/lib/systemd/system/epiphany-webkit-debug.service"
            "$SYSCONF/rc.d/init.d/epiphany-webkit-debug"
+           "$SYSCONF/init.d/epiphany-webkit-debug"
            "$SYSCONF/sysusers.d/epiphany-webkit-debug.conf"
+           "/usr/lib/sysusers.d/epiphany-webkit-debug.conf"
            "$PREFIX/share/doc/epiphany-webkit-debug/epiphany-webkit-debug.conf.example"
            "$PREFIX/share/doc/epiphany-webkit-debug/README.md")
 fi
@@ -121,11 +132,18 @@ if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
 fi
 
 # ---- firewall: close only the port install.sh opened ------------------------------
-if [ -n "$FW_PORT" ] && command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-    if firewall-cmd --permanent --query-port="$FW_PORT/tcp" >/dev/null 2>&1; then
-        say "Closing $FW_PORT/tcp in firewalld"
-        run firewall-cmd --permanent --remove-port="$FW_PORT/tcp" >/dev/null
-        run firewall-cmd --reload >/dev/null
+if [ -n "$FW_PORT" ]; then
+    if [ "$FW_BACKEND" = ufw ] && command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        if ufw status 2>/dev/null | grep -Eq "^${FW_PORT}/tcp([[:space:]]+\(v6\))?[[:space:]]+ALLOW"; then
+            say "Closing $FW_PORT/tcp in ufw"
+            run ufw delete allow "$FW_PORT/tcp" >/dev/null
+        fi
+    elif [ "${FW_BACKEND:-firewalld}" = firewalld ] && command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        if firewall-cmd --permanent --query-port="$FW_PORT/tcp" >/dev/null 2>&1; then
+            say "Closing $FW_PORT/tcp in firewalld"
+            run firewall-cmd --permanent --remove-port="$FW_PORT/tcp" >/dev/null
+            run firewall-cmd --reload >/dev/null
+        fi
     fi
 fi
 
@@ -135,7 +153,8 @@ run rm -rf /run/epiphany-webkit-debug
 # ---- purge ---------------------------------------------------------------------
 if [ $PURGE = 1 ]; then
     say "Purging config, data and user"
-    run rm -rf "$SYSCONF/epiphany-webkit-debug" "$DATA_DIR" "$SYSCONF/sysconfig/epiphany-webkit-debug"
+    run rm -rf "$SYSCONF/epiphany-webkit-debug" "$DATA_DIR" \
+        "$SYSCONF/sysconfig/epiphany-webkit-debug" "$SYSCONF/default/epiphany-webkit-debug"
     if id epiphany-webkit-debug >/dev/null 2>&1; then run userdel epiphany-webkit-debug; fi
     if getent group epiphany-webkit-debug >/dev/null 2>&1; then run groupdel epiphany-webkit-debug 2>/dev/null || true; fi
     echo

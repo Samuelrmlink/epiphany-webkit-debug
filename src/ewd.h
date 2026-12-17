@@ -4,6 +4,19 @@
 #include <glib.h>
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>
+#include <string.h>
+
+#if !GLIB_CHECK_VERSION(2, 68, 0)
+static inline gpointer ewd_memdup2(gconstpointer mem, gsize byte_size)
+{
+    if (!mem || byte_size == 0)
+        return NULL;
+    gpointer copy = g_malloc(byte_size);
+    memcpy(copy, mem, byte_size);
+    return copy;
+}
+#define g_memdup2 ewd_memdup2
+#endif
 
 #ifndef EWD_VERSION
 #define EWD_VERSION "dev"

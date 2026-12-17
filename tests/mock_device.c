@@ -84,7 +84,7 @@ static void send_target_list(Client *c, gboolean empty)
     GVariantBuilder vb;
     g_variant_builder_init(&vb, G_VARIANT_TYPE("a(tsssb)"));
     if (!empty) {
-        g_variant_builder_add(&vb, "(tsssb)", c->target_id, "WebPage", "Mock Chartplotter App",
+        g_variant_builder_add(&vb, "(tsssb)", c->target_id, "WebPage", "Mock Web App",
                               "http://127.0.0.1/mock-app/index.html", FALSE);
         g_variant_builder_add(&vb, "(tsssb)", (guint64)999, "JavaScript", "jsc context", "", FALSE);
     }
@@ -108,7 +108,7 @@ static gboolean on_ws_frame(gpointer data)
     int len = 200 + g_random_int_range(0, 1800);
     g_autofree char *m = g_strdup_printf(
         "{\"method\":\"Network.webSocketFrameReceived\",\"params\":{\"requestId\":\"ws-1\",\"timestamp\":%.3f,"
-        "\"response\":{\"opcode\":1,\"mask\":false,\"payloadData\":\"{\\\"nmea\\\":\\\"$GPRMC,...\\\"}\",\"payloadLength\":%d}}}",
+        "\"response\":{\"opcode\":1,\"mask\":false,\"payloadData\":\"{\\\"event\\\":\\\"tick\\\"}\",\"payloadLength\":%d}}}",
         g_get_monotonic_time() / 1e6, len);
     to_page(c, m);
     if (g_random_int_range(0, 10) == 0) {
@@ -168,7 +168,7 @@ static gboolean on_tick(gpointer data)
         to_page(c, con);
     }
     if (c->tick == 1 && c->network) {
-        to_page(c, "{\"method\":\"Network.webSocketCreated\",\"params\":{\"requestId\":\"ws-1\",\"url\":\"ws://127.0.0.1:8080/nmea\"}}");
+        to_page(c, "{\"method\":\"Network.webSocketCreated\",\"params\":{\"requestId\":\"ws-1\",\"url\":\"ws://127.0.0.1:8080/events\"}}");
     }
     if (opt_hang_after && el > opt_hang_after && !c->hung) {
         g_print("mock: hanging (socket stays open)\n");
@@ -224,18 +224,43 @@ static void reply_inner(Client *c, gint64 id, const char *method, JsonObject *pa
     to_page(c, r);
 }
 
+static const char *obj_str(JsonObject *o, const char *member, const char *def)
+{
+    if (!o || !json_object_has_member(o, member))
+        return def;
+    JsonNode *n = json_object_get_member(o, member);
+    if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_STRING)
+        return def;
+    return json_node_get_string(n);
+}
+
+static gint64 obj_int(JsonObject *o, const char *member, gint64 def)
+{
+    if (!o || !json_object_has_member(o, member))
+        return def;
+    JsonNode *n = json_object_get_member(o, member);
+    if (!n || !JSON_NODE_HOLDS_VALUE(n))
+        return def;
+    GType t = json_node_get_value_type(n);
+    if (t == G_TYPE_INT64)
+        return json_node_get_int(n);
+    if (t == G_TYPE_DOUBLE)
+        return (gint64)json_node_get_double(n);
+    return def;
+}
+
 static void handle_backend(Client *c, const char *json)
 {
     g_autoptr(JsonParser) p = json_parser_new();
     if (!json_parser_load_from_data(p, json, -1, NULL))
         return;
     JsonObject *o = json_node_get_object(json_parser_get_root(p));
-    const char *method = json_object_get_string_member_with_default(o, "method", "");
-    gint64 oid = json_object_get_int_member_with_default(o, "id", 0);
+    const char *method = obj_str(o, "method", "");
+    gint64 oid = obj_int(o, "id", 0);
     if (!strcmp(method, "Target.sendMessageToTarget")) {
         JsonObject *params = json_object_get_object_member(o, "params");
-        const char *tid = json_object_get_string_member_with_default(params, "targetId", "");
-        const char *msg = json_object_get_string_member_with_default(params, "message", "{}");
+        const char *tid = obj_str(params, "targetId", "");
+        const char *msg = obj_str(params, "message", "{}");
         g_autofree char *ok = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"result\":{}}", oid);
         if (g_strcmp0(tid, c->page_id)) {
             g_autofree char *e = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"error\":{\"code\":-32000,\"message\":\"Unknown target\"}}", oid);
@@ -247,8 +272,8 @@ static void handle_backend(Client *c, const char *json)
         if (!json_parser_load_from_data(ip, msg, -1, NULL))
             return;
         JsonObject *io = json_node_get_object(json_parser_get_root(ip));
-        reply_inner(c, json_object_get_int_member_with_default(io, "id", 0),
-                    json_object_get_string_member_with_default(io, "method", ""), NULL);
+        reply_inner(c, obj_int(io, "id", 0),
+                    obj_str(io, "method", ""), NULL);
     }
 }
 

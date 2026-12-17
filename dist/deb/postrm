@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+
+USER=epiphany-webkit-debug
+DATA_DIR=/var/lib/epiphany-webkit-debug
+
+case "$1" in
+    remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+    purge)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl reset-failed epiphany-webkit-debug.service >/dev/null 2>&1 || true
+        fi
+        if command -v update-rc.d >/dev/null 2>&1; then
+            update-rc.d -f epiphany-webkit-debug remove >/dev/null 2>&1 || true
+        fi
+        rm -rf /etc/epiphany-webkit-debug "$DATA_DIR" /etc/default/epiphany-webkit-debug /run/epiphany-webkit-debug
+        if id "$USER" >/dev/null 2>&1; then
+            userdel "$USER" >/dev/null 2>&1 || true
+        fi
+        if getent group "$USER" >/dev/null 2>&1; then
+            groupdel "$USER" >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

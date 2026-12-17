@@ -8,6 +8,62 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef EWD_HAVE_LIBSOUP3
+#define EWD_HAVE_LIBSOUP3 1
+#endif
+
+#if EWD_HAVE_LIBSOUP3
+typedef SoupServerMessage EwdHttpMsg;
+#define EWD_HANDLER_ARGS SoupServer *srv, EwdHttpMsg *msg, const char *path, GHashTable *query, gpointer ud
+#define ewd_msg_set_status(m, s)         soup_server_message_set_status((m), (s), NULL)
+#define ewd_msg_req_headers(m)           soup_server_message_get_request_headers(m)
+#define ewd_msg_resp_headers(m)          soup_server_message_get_response_headers(m)
+#define ewd_msg_req_body(m)              soup_server_message_get_request_body(m)
+#define ewd_msg_resp_body(m)             soup_server_message_get_response_body(m)
+#define ewd_msg_method(m)                soup_server_message_get_method(m)
+#define ewd_msg_set_response(m, c, b, l) soup_server_message_set_response((m), (c), SOUP_MEMORY_TAKE, (b), (l))
+#else
+typedef SoupMessage EwdHttpMsg;
+#define EWD_HANDLER_ARGS SoupServer *srv, EwdHttpMsg *msg, const char *path, GHashTable *query, SoupClientContext *client, gpointer ud
+#define ewd_msg_set_status(m, s)         soup_message_set_status((m), (s))
+#define ewd_msg_req_headers(m)           ((m)->request_headers)
+#define ewd_msg_resp_headers(m)          ((m)->response_headers)
+#define ewd_msg_req_body(m)              ((m)->request_body)
+#define ewd_msg_resp_body(m)             ((m)->response_body)
+#define ewd_msg_method(m)                ((m)->method)
+#define ewd_msg_set_response(m, c, b, l) soup_message_set_response((m), (c), SOUP_MEMORY_TAKE, (b), (l))
+#endif
+
+static gboolean method_is(const char *method, const char *want)
+{
+    return g_strcmp0(method, want) == 0;
+}
+
+static GBytes *ewd_body_flatten(SoupMessageBody *body)
+{
+#if EWD_HAVE_LIBSOUP3
+    return soup_message_body_flatten(body);
+#else
+    SoupBuffer *buf = soup_message_body_flatten(body);
+    GBytes *bytes = soup_buffer_get_as_bytes(buf);
+    soup_buffer_free(buf);
+    return bytes;
+#endif
+}
+
+static void ewd_body_append_bytes(SoupMessageBody *body, GBytes *bytes)
+{
+#if EWD_HAVE_LIBSOUP3
+    soup_message_body_append_bytes(body, bytes);
+#else
+    gsize len = 0;
+    const void *data = g_bytes_get_data(bytes, &len);
+    SoupBuffer *buf = soup_buffer_new_with_owner(data, len, g_bytes_ref(bytes), (GDestroyNotify)g_bytes_unref);
+    soup_message_body_append_buffer(body, buf);
+    soup_buffer_free(buf);
+#endif
+}
+
 static SoupServer *server;
 /* One per /ws connection. `sub` is the session whose records are streamed to it. Pending
  * history replies hold a reference, so the struct outlives a closed connection briefly. */
@@ -36,20 +92,20 @@ static guint status_id, status_periodic_id;
 
 /* ---- helpers ------------------------------------------------------------ */
 
-static void reply_text(SoupServerMessage *msg, guint status, const char *ctype, char *body_take)
+static void reply_text(EwdHttpMsg *msg, guint status, const char *ctype, char *body_take)
 {
-    soup_server_message_set_status(msg, status, NULL);
-    SoupMessageHeaders *h = soup_server_message_get_response_headers(msg);
+    ewd_msg_set_status(msg, status);
+    SoupMessageHeaders *h = ewd_msg_resp_headers(msg);
     soup_message_headers_replace(h, "Cache-Control", "no-store");
-    soup_server_message_set_response(msg, ctype, SOUP_MEMORY_TAKE, body_take, strlen(body_take));
+    ewd_msg_set_response(msg, ctype, body_take, strlen(body_take));
 }
 
-static void reply_json(SoupServerMessage *msg, guint status, JsonNode *node)
+static void reply_json(EwdHttpMsg *msg, guint status, JsonNode *node)
 {
     reply_text(msg, status, "application/json", json_node_to_compact(node));
 }
 
-static void reply_error(SoupServerMessage *msg, guint status, const char *message)
+static void reply_error(EwdHttpMsg *msg, guint status, const char *message)
 {
     GString *s = g_string_new("{\"error\":");
     json_escape_append(s, message);
@@ -57,7 +113,7 @@ static void reply_error(SoupServerMessage *msg, guint status, const char *messag
     reply_text(msg, status, "application/json", g_string_free(s, FALSE));
 }
 
-static void reply_ok(SoupServerMessage *msg)
+static void reply_ok(EwdHttpMsg *msg)
 {
     reply_text(msg, 200, "application/json", g_strdup("{\"ok\":true}"));
 }
@@ -75,10 +131,10 @@ static guint status_for_error(GError *e)
     }
 }
 
-static JsonObject *request_object(SoupServerMessage *msg, JsonNode **keep, GError **error)
+static JsonObject *request_object(EwdHttpMsg *msg, JsonNode **keep, GError **error)
 {
-    SoupMessageBody *body = soup_server_message_get_request_body(msg);
-    g_autoptr(GBytes) bytes = soup_message_body_flatten(body);
+    SoupMessageBody *body = ewd_msg_req_body(msg);
+    g_autoptr(GBytes) bytes = ewd_body_flatten(body);
     gsize len;
     const char *data = g_bytes_get_data(bytes, &len);
     if (!len) {
@@ -108,19 +164,14 @@ static double query_num(GHashTable *q, const char *k, double def)
 
 /* ---- auth --------------------------------------------------------------- */
 
-static gboolean token_ok(SoupServerMessage *msg)
+static gboolean token_ok(EwdHttpMsg *msg, GHashTable *query)
 {
     if (!cfg->auth_token)
         return TRUE;
-    GUri *uri = soup_server_message_get_uri(msg);
-    const char *q = g_uri_get_query(uri);
-    if (q) {
-        g_autoptr(GHashTable) qt = g_uri_parse_params(q, -1, "&", G_URI_PARAMS_NONE, NULL);
-        const char *t = qt ? g_hash_table_lookup(qt, "token") : NULL;
-        if (t && !strcmp(t, cfg->auth_token))
-            return TRUE;
-    }
-    SoupMessageHeaders *h = soup_server_message_get_request_headers(msg);
+    const char *t = query ? g_hash_table_lookup(query, "token") : NULL;
+    if (t && !strcmp(t, cfg->auth_token))
+        return TRUE;
+    SoupMessageHeaders *h = ewd_msg_req_headers(msg);
     const char *auth = soup_message_headers_get_one(h, "Authorization");
     if (auth && g_str_has_prefix(auth, "Bearer ") && !strcmp(auth + 7, cfg->auth_token))
         return TRUE;
@@ -129,16 +180,16 @@ static gboolean token_ok(SoupServerMessage *msg)
         g_auto(GStrv) parts = g_strsplit(cookie, ";", -1);
         for (char **p = parts; *p; p++) {
             char *c = g_strstrip(*p);
-            if (g_str_has_prefix(c, "ewd_token=") && !strcmp(c + 13, cfg->auth_token))
+            if (g_str_has_prefix(c, "ewd_token=") && !strcmp(c + strlen("ewd_token="), cfg->auth_token))
                 return TRUE;
         }
     }
     return FALSE;
 }
 
-static void early_handler(SoupServer *srv, SoupServerMessage *msg, const char *path, GHashTable *query, gpointer ud)
+static void early_handler(EWD_HANDLER_ARGS)
 {
-    if (!token_ok(msg))
+    if (!token_ok(msg, query))
         reply_error(msg, 401, "missing or invalid token (open the UI as /?token=...)");
 }
 
@@ -153,10 +204,10 @@ static const char *content_type(const char *path)
     return "application/octet-stream";
 }
 
-static void static_handler(SoupServer *srv, SoupServerMessage *msg, const char *path, GHashTable *query, gpointer ud)
+static void static_handler(EWD_HANDLER_ARGS)
 {
-    const char *method = soup_server_message_get_method(msg);
-    if (method != SOUP_METHOD_GET && method != SOUP_METHOD_HEAD) {
+    const char *method = ewd_msg_method(msg);
+    if (!method_is(method, "GET") && !method_is(method, "HEAD")) {
         reply_error(msg, 405, "method not allowed");
         return;
     }
@@ -187,32 +238,32 @@ static void static_handler(SoupServer *srv, SoupServerMessage *msg, const char *
         reply_error(msg, 404, "not found");
         return;
     }
-    SoupMessageHeaders *h = soup_server_message_get_response_headers(msg);
+    SoupMessageHeaders *h = ewd_msg_resp_headers(msg);
     if (cfg->auth_token && query && g_hash_table_lookup(query, "token")) {
         g_autofree char *cookie = g_strdup_printf("ewd_token=%s; Path=/; HttpOnly; SameSite=Strict", cfg->auth_token);
         soup_message_headers_append(h, "Set-Cookie", cookie);
     }
     soup_message_headers_replace(h, "Cache-Control", "no-cache");
     soup_message_headers_set_content_type(h, content_type(path), NULL);
-    soup_message_body_append_bytes(soup_server_message_get_response_body(msg), bytes);
-    soup_server_message_set_status(msg, 200, NULL);
+    ewd_body_append_bytes(ewd_msg_resp_body(msg), bytes);
+    ewd_msg_set_status(msg, 200);
     g_bytes_unref(bytes);
 }
 
 /* ---- API ---------------------------------------------------------------- */
 
-static void api_devices(SoupServerMessage *msg, const char *method, char **parts, int np)
+static void api_devices(EwdHttpMsg *msg, const char *method, char **parts, int np)
 {
     /* parts: ["devices", name?, action?] */
     g_autoptr(GError) err = NULL;
     g_autoptr(JsonNode) body = NULL;
     if (np == 1) {
-        if (method == SOUP_METHOD_GET) {
+        if (method_is(method, "GET")) {
             g_autoptr(JsonNode) st = devmgr_status_json();
             reply_json(msg, 200, json_object_get_member(json_node_get_object(st), "devices"));
             return;
         }
-        if (method == SOUP_METHOD_POST) {
+        if (method_is(method, "POST")) {
             JsonObject *o = request_object(msg, &body, &err);
             DeviceSpec s;
             if (!o || !devmgr_spec_from_json(o, &s, &err)) {
@@ -239,10 +290,10 @@ static void api_devices(SoupServerMessage *msg, const char *method, char **parts
         return;
     }
     if (np == 2) {
-        if (method == SOUP_METHOD_GET) {
+        if (method_is(method, "GET")) {
             g_autoptr(JsonNode) st = device_status_json(d);
             reply_json(msg, 200, st);
-        } else if (method == SOUP_METHOD_PATCH || method == SOUP_METHOD_PUT) {
+        } else if (method_is(method, "PATCH") || method_is(method, "PUT")) {
             JsonObject *o = request_object(msg, &body, &err);
             if (!o || !devmgr_update_runtime(name, o, &err)) {
                 reply_error(msg, status_for_error(err), err->message);
@@ -250,7 +301,7 @@ static void api_devices(SoupServerMessage *msg, const char *method, char **parts
             }
             g_autoptr(JsonNode) st = device_status_json(devmgr_get(name));
             reply_json(msg, 200, st);
-        } else if (method == SOUP_METHOD_DELETE) {
+        } else if (method_is(method, "DELETE")) {
             if (!devmgr_remove(name, &err))
                 reply_error(msg, status_for_error(err), err->message);
             else
@@ -260,7 +311,7 @@ static void api_devices(SoupServerMessage *msg, const char *method, char **parts
         }
         return;
     }
-    if (np == 3 && method == SOUP_METHOD_POST) {
+    if (np == 3 && method_is(method, "POST")) {
         const char *action = parts[2];
         if (!strcmp(action, "pause")) {
             /* optional body {"minutes": N}: resume automatically after N minutes (0 = never) */
@@ -289,11 +340,11 @@ static void api_devices(SoupServerMessage *msg, const char *method, char **parts
     reply_error(msg, 404, "not found");
 }
 
-static void api_sessions(SoupServerMessage *msg, const char *method, char **parts, int np, GHashTable *query)
+static void api_sessions(EwdHttpMsg *msg, const char *method, char **parts, int np, GHashTable *query)
 {
     g_autoptr(GError) err = NULL;
     if (np == 1) {
-        if (method != SOUP_METHOD_GET) {
+        if (!method_is(method, "GET")) {
             reply_error(msg, 405, "method not allowed");
             return;
         }
@@ -303,7 +354,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
     }
     const char *id = parts[1];
     if (np == 2) {
-        if (method == SOUP_METHOD_GET) {
+        if (method_is(method, "GET")) {
             g_autoptr(JsonNode) n = sessions_get_json(id);
             if (!n)
                 reply_error(msg, 404, "unknown session");
@@ -311,7 +362,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
                 reply_json(msg, 200, n);
             return;
         }
-        if (method == SOUP_METHOD_PATCH) {
+        if (method_is(method, "PATCH")) {
             g_autoptr(JsonNode) body = NULL;
             JsonObject *o = request_object(msg, &body, &err);
             if (!o) {
@@ -339,7 +390,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         return;
     }
     if (np == 3 && !strcmp(parts[2], "series")) {
-        if (method != SOUP_METHOD_GET) {
+        if (!method_is(method, "GET")) {
             reply_error(msg, 405, "method not allowed");
             return;
         }
@@ -353,7 +404,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         return;
     }
     if (np == 3 && !strcmp(parts[2], "raw")) {
-        if (method != SOUP_METHOD_GET) {
+        if (!method_is(method, "GET")) {
             reply_error(msg, 405, "method not allowed");
             return;
         }
@@ -365,17 +416,17 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         }
         GBytes *bytes = g_mapped_file_get_bytes(mf);
         g_mapped_file_unref(mf);
-        SoupMessageHeaders *h = soup_server_message_get_response_headers(msg);
+        SoupMessageHeaders *h = ewd_msg_resp_headers(msg);
         soup_message_headers_set_content_type(h, "application/x-ndjson", NULL);
         g_autofree char *disp = g_strdup_printf("attachment; filename=\"%s.ndjson\"", id);
         soup_message_headers_replace(h, "Content-Disposition", disp);
-        soup_message_body_append_bytes(soup_server_message_get_response_body(msg), bytes);
+        ewd_body_append_bytes(ewd_msg_resp_body(msg), bytes);
         g_bytes_unref(bytes);
-        soup_server_message_set_status(msg, 200, NULL);
+        ewd_msg_set_status(msg, 200);
         return;
     }
     if (np == 3 && !strcmp(parts[2], "comments")) {
-        if (method != SOUP_METHOD_POST) {
+        if (!method_is(method, "POST")) {
             reply_error(msg, 405, "method not allowed");
             return;
         }
@@ -396,7 +447,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
     }
     if (np == 4 && !strcmp(parts[2], "comments")) {
         const char *cid = parts[3];
-        if (method == SOUP_METHOD_PATCH || method == SOUP_METHOD_PUT) {
+        if (method_is(method, "PATCH") || method_is(method, "PUT")) {
             g_autoptr(JsonNode) body = NULL;
             JsonObject *o = request_object(msg, &body, &err);
             if (!o) {
@@ -413,7 +464,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
             reply_json(msg, 200, n);
             return;
         }
-        if (method == SOUP_METHOD_DELETE) {
+        if (method_is(method, "DELETE")) {
             if (!sessions_delete_marker(id, cid, &err)) {
                 reply_error(msg, status_for_error(err), err->message);
                 return;
@@ -425,7 +476,7 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
         return;
     }
     if (np == 3 && (!strcmp(parts[2], "stop") || !strcmp(parts[2], "restart"))) {
-        if (method != SOUP_METHOD_POST) {
+        if (!method_is(method, "POST")) {
             reply_error(msg, 405, "method not allowed");
             return;
         }
@@ -452,9 +503,9 @@ static void api_sessions(SoupServerMessage *msg, const char *method, char **part
     reply_error(msg, 404, "not found");
 }
 
-static void api_handler(SoupServer *srv, SoupServerMessage *msg, const char *path, GHashTable *query, gpointer ud)
+static void api_handler(EWD_HANDLER_ARGS)
 {
-    const char *method = soup_server_message_get_method(msg);
+    const char *method = ewd_msg_method(msg);
     g_auto(GStrv) raw = g_strsplit(path + strlen("/api/"), "/", 8);
     char *parts[8] = { 0 };
     int np = 0;
@@ -471,7 +522,7 @@ static void api_handler(SoupServer *srv, SoupServerMessage *msg, const char *pat
     } else if (!strcmp(parts[0], "sessions")) {
         api_sessions(msg, method, parts, np, query);
     } else if (!strcmp(parts[0], "reload") && np == 1) {
-        if (method != SOUP_METHOD_POST) {
+        if (!method_is(method, "POST")) {
             reply_error(msg, 405, "method not allowed");
         } else {
             reply_ok(msg);
@@ -744,7 +795,11 @@ static void on_ws_closed(SoupWebsocketConnection *c, gpointer ud)
     ws_client_unref(wc);
 }
 
+#if EWD_HAVE_LIBSOUP3
 static void ws_handler(SoupServer *srv, SoupServerMessage *msg, const char *path, SoupWebsocketConnection *c, gpointer ud)
+#else
+static void ws_handler(SoupServer *srv, SoupWebsocketConnection *c, const char *path, SoupClientContext *client, gpointer ud)
+#endif
 {
     WsClient *wc = g_new0(WsClient, 1);
     wc->conn = g_object_ref(c);

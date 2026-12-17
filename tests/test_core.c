@@ -120,8 +120,8 @@ static void test_device_arg(void)
     g_assert_cmpuint(s.port, ==, 9222);
     g_assert_cmpstr(s.name, ==, "10-0-0-5");
     device_spec_clear(&s);
-    g_assert_true(config_parse_device_arg("helm=192.168.1.20:9333", &s, NULL));
-    g_assert_cmpstr(s.name, ==, "helm");
+    g_assert_true(config_parse_device_arg("dev1=192.168.1.20:9333", &s, NULL));
+    g_assert_cmpstr(s.name, ==, "dev1");
     g_assert_cmpstr(s.host, ==, "192.168.1.20");
     g_assert_cmpuint(s.port, ==, 9333);
     device_spec_clear(&s);
@@ -155,10 +155,10 @@ static void test_session_notes(void)
     g_assert_no_error(err);
     cfg->data_dir = dir;
     sessions_init();
-    Session *s = session_open("helm", "127.0.0.1:9222", 1, 1, "App", "http://x/", "[]");
+    Session *s = session_open("dev1", "127.0.0.1:9222", 1, 1, "App", "http://x/", "[]");
     const char *id = session_id(s);
 
-    g_assert_true(sessions_set_title(id, "  Radio spike  ", NULL));
+    g_assert_true(sessions_set_title(id, "  Memory spike  ", NULL));
     g_assert_true(sessions_set_comment(id, "looked at memory", NULL));
     g_autofree char *mid = NULL;
     g_assert_true(sessions_add_marker(id, 1700000000.25, "  tapped  ", &mid, NULL));
@@ -168,7 +168,7 @@ static void test_session_notes(void)
 
     g_autoptr(JsonNode) n = sessions_get_json(id);
     JsonObject *o = json_node_get_object(n);
-    g_assert_cmpstr(jobj_str(o, "title"), ==, "Radio spike");
+    g_assert_cmpstr(jobj_str(o, "title"), ==, "Memory spike");
     g_assert_cmpstr(jobj_str(o, "comment"), ==, "looked at memory");
     JsonArray *ms = jobj_arr(o, "markers");
     g_assert_cmpuint(json_array_get_length(ms), ==, 9);

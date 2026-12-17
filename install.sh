@@ -17,6 +17,12 @@ STATE_FILE=$SYSCONF/epiphany-webkit-debug/.install-state       # read by uninsta
 MANIFEST_COPY=$SYSCONF/epiphany-webkit-debug/.install-manifest
 CONF=$SYSCONF/epiphany-webkit-debug/epiphany-webkit-debug.conf
 DATA_DIR=/var/lib/epiphany-webkit-debug
+if [ -d "$SYSCONF/rc.d/init.d" ]; then
+    INIT_DIR="$SYSCONF/rc.d/init.d"
+else
+    INIT_DIR="$SYSCONF/init.d"
+fi
+INIT_SCRIPT="$INIT_DIR/epiphany-webkit-debug"
 
 PREFIX=/usr/local
 INIT=auto          # auto | systemd | sysv
@@ -37,7 +43,7 @@ Usage: $0 [options]
   --no-build         don't (re)build; install what is already in ./build
   --no-enable        register the service but don't enable it at boot
   --no-start         don't start (or restart) the service now
-  --no-firewall      don't open the web UI port in firewalld
+  --no-firewall      don't open the web UI port in firewalld/ufw
   --dry-run          print the privileged commands instead of running them
   -h, --help         this help
 
@@ -79,13 +85,29 @@ case "$INIT" in
 esac
 
 # ---- build (as the invoking user, never as root if we can avoid it) ---------------
+dep_install_hint() {
+    if command -v apt-get >/dev/null; then
+        local soup_pkg=libsoup-3.0-dev
+        if command -v apt-cache >/dev/null && ! apt-cache show libsoup-3.0-dev >/dev/null 2>&1; then
+            soup_pkg=libsoup2.4-dev
+        fi
+        echo "    sudo apt-get update && sudo apt-get install -y gcc cmake ninja-build pkg-config libglib2.0-dev $soup_pkg libjson-glib-dev"
+    else
+        echo "    sudo dnf install gcc cmake ninja-build pkgconf-pkg-config glib2-devel libsoup3-devel json-glib-devel"
+    fi
+}
+
 build() {
-    for t in cmake ninja pkg-config gcc; do
-        command -v $t >/dev/null || die "$t not found. Install the build dependencies:
-    sudo dnf install gcc cmake ninja-build pkgconf-pkg-config glib2-devel libsoup3-devel json-glib-devel"
+    local hint
+    hint=$(dep_install_hint)
+    for t in cmake ninja pkg-config gcc glib-compile-resources; do
+        command -v "$t" >/dev/null || die "$t not found. Install the build dependencies:
+$hint"
     done
-    pkg-config --exists glib-2.0 gio-unix-2.0 libsoup-3.0 json-glib-1.0 || die "missing -devel packages:
-    sudo dnf install glib2-devel libsoup3-devel json-glib-devel"
+    pkg-config --exists 'glib-2.0 >= 2.64' 'gio-2.0 >= 2.64' gio-unix-2.0 'json-glib-1.0 >= 1.4' &&
+    { pkg-config --exists 'libsoup-3.0 >= 3.0' || pkg-config --exists 'libsoup-2.4 >= 2.58'; } ||
+        die "missing development packages (or versions too old):
+$hint"
     say "Building in $BUILD_DIR"
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DCMAKE_INSTALL_PREFIX="$PREFIX" >/dev/null
@@ -127,7 +149,7 @@ fi
 service_active() {
     case "$INIT" in
         systemd) systemctl is-active --quiet epiphany-webkit-debug 2>/dev/null ;;
-        sysv)    [ -x $SYSCONF/rc.d/init.d/epiphany-webkit-debug ] && $SYSCONF/rc.d/init.d/epiphany-webkit-debug status >/dev/null 2>&1 ;;
+        sysv)    [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" status >/dev/null 2>&1 ;;
     esac
 }
 
@@ -137,7 +159,7 @@ if service_active; then
     say "Stopping running epiphany-webkit-debug for the upgrade"
     case "$INIT" in
         systemd) run systemctl stop epiphany-webkit-debug ;;
-        sysv)    run $SYSCONF/rc.d/init.d/epiphany-webkit-debug stop ;;
+        sysv)    run "$INIT_SCRIPT" stop ;;
     esac
 fi
 
@@ -152,14 +174,22 @@ if [ $DRY_RUN = 0 ]; then
     fi
 fi
 
+if [ "$PREFIX" = "/usr" ]; then
+    SYSUSERS_FILE=/usr/lib/sysusers.d/epiphany-webkit-debug.conf
+else
+    SYSUSERS_FILE=$SYSCONF/sysusers.d/epiphany-webkit-debug.conf
+fi
+
 say "Creating the epiphany-webkit-debug system user"
 if id epiphany-webkit-debug >/dev/null 2>&1; then
     echo "    user epiphany-webkit-debug already exists"
 elif command -v systemd-sysusers >/dev/null; then
-    run systemd-sysusers $SYSCONF/sysusers.d/epiphany-webkit-debug.conf
+    run systemd-sysusers "$SYSUSERS_FILE"
 else
-    run useradd --system --home-dir $DATA_DIR --no-create-home \
-        --shell /sbin/nologin --comment "epiphany-webkit-debug WebKit inspector monitor" epiphany-webkit-debug
+    nologin=$(command -v nologin 2>/dev/null || echo /usr/sbin/nologin)
+    [ -x "$nologin" ] || nologin=/sbin/nologin
+    run useradd --system --user-group --home-dir $DATA_DIR --no-create-home \
+        --shell "$nologin" --comment "epiphany-webkit-debug WebKit inspector monitor" epiphany-webkit-debug
 fi
 
 # Data dir (systemd's StateDirectory= would create it too; SysV needs it).
@@ -181,10 +211,17 @@ case "$INIT" in
             run chkconfig --add epiphany-webkit-debug
             if [ $DO_ENABLE = 1 ]; then run chkconfig epiphany-webkit-debug on; else run chkconfig epiphany-webkit-debug off; fi
         elif command -v update-rc.d >/dev/null; then
-            run ln -sf $SYSCONF/rc.d/init.d/epiphany-webkit-debug /etc/init.d/epiphany-webkit-debug
-            if [ $DO_ENABLE = 1 ]; then run update-rc.d epiphany-webkit-debug defaults; fi
+            if [ "$INIT_SCRIPT" != "/etc/init.d/epiphany-webkit-debug" ]; then
+                run ln -sf "$INIT_SCRIPT" /etc/init.d/epiphany-webkit-debug
+            fi
+            if [ $DO_ENABLE = 1 ]; then
+                run update-rc.d epiphany-webkit-debug defaults
+            else
+                run update-rc.d epiphany-webkit-debug defaults
+                run update-rc.d epiphany-webkit-debug disable
+            fi
         else
-            warn "neither chkconfig nor update-rc.d found; enable $SYSCONF/rc.d/init.d/epiphany-webkit-debug by hand"
+            warn "neither chkconfig nor update-rc.d found; enable $INIT_SCRIPT by hand"
         fi
         ;;
 esac
@@ -195,20 +232,35 @@ PORT=""
 [ -z "$PORT" ] && [ -r "$SRC_DIR/dist/epiphany-webkit-debug.conf" ] && PORT=$(sed -n '/^\[epiphany-webkit-debug\]/,/^\[/{s/^[[:space:]]*http-port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p}' "$SRC_DIR/dist/epiphany-webkit-debug.conf" | head -n1)
 PORT=${PORT:-9480}
 FW_PORT=""
-if [ $DO_FIREWALL = 1 ] && command -v firewall-cmd >/dev/null &&
-   { [ $DRY_RUN = 1 ] || firewall-cmd --state >/dev/null 2>&1; }; then
-    if [ $DRY_RUN = 0 ] && firewall-cmd --permanent --query-port=$PORT/tcp >/dev/null 2>&1; then
-        echo "    firewall: $PORT/tcp already open"
-    else
-        say "Opening $PORT/tcp in firewalld"
-        run firewall-cmd --permanent --add-port=$PORT/tcp >/dev/null
-        run firewall-cmd --reload >/dev/null
-        FW_PORT=$PORT     # only remember ports we opened, so uninstall doesn't close others
+FW_BACKEND=""
+if [ $DO_FIREWALL = 1 ]; then
+    if command -v firewall-cmd >/dev/null &&
+       { [ $DRY_RUN = 1 ] || firewall-cmd --state >/dev/null 2>&1; }; then
+        if [ $DRY_RUN = 0 ] && firewall-cmd --permanent --query-port=$PORT/tcp >/dev/null 2>&1; then
+            echo "    firewall: $PORT/tcp already open"
+        else
+            say "Opening $PORT/tcp in firewalld"
+            run firewall-cmd --permanent --add-port=$PORT/tcp >/dev/null
+            run firewall-cmd --reload >/dev/null
+            FW_PORT=$PORT     # only remember ports we opened, so uninstall doesn't close others
+            FW_BACKEND=firewalld
+        fi
+    elif command -v ufw >/dev/null &&
+         { [ $DRY_RUN = 1 ] || ufw status 2>/dev/null | grep -q '^Status: active'; }; then
+        if [ $DRY_RUN = 0 ] && ufw status 2>/dev/null | grep -Eq "^${PORT}/tcp([[:space:]]+\(v6\))?[[:space:]]+ALLOW"; then
+            echo "    firewall (ufw): $PORT/tcp already open"
+        else
+            say "Opening $PORT/tcp in ufw"
+            run ufw allow "$PORT/tcp" comment "epiphany-webkit-debug" >/dev/null
+            FW_PORT=$PORT
+            FW_BACKEND=ufw
+        fi
     fi
 fi
 # keep a previously recorded firewall port across upgrades
 if [ -z "$FW_PORT" ] && [ -r "$STATE_FILE" ]; then
     FW_PORT=$(sed -n 's/^FW_PORT=//p' "$STATE_FILE")
+    FW_BACKEND=$(sed -n 's/^FW_BACKEND=//p' "$STATE_FILE")
 fi
 
 if [ $DRY_RUN = 0 ]; then
@@ -217,6 +269,7 @@ if [ $DRY_RUN = 0 ]; then
 PREFIX=$PREFIX
 INIT=$INIT
 FW_PORT=$FW_PORT
+FW_BACKEND=$FW_BACKEND
 EOF
 fi
 
@@ -225,7 +278,7 @@ if [ $DO_START = 1 ] || [ $WAS_RUNNING = 1 ]; then
     say "Starting epiphany-webkit-debug"
     case "$INIT" in
         systemd) run systemctl start epiphany-webkit-debug ;;
-        sysv)    run $SYSCONF/rc.d/init.d/epiphany-webkit-debug start ;;
+        sysv)    run "$INIT_SCRIPT" start ;;
     esac
     if [ $DRY_RUN = 0 ]; then
         sleep 1
@@ -245,9 +298,12 @@ if [ $INIT = systemd ]; then cat <<EOF
   Control:  systemctl {status|stop|start|restart|reload} epiphany-webkit-debug
   Logs:     journalctl -u epiphany-webkit-debug -f
 EOF
-else cat <<EOF
+else
+    syslog_file=/var/log/messages
+    [ -f /etc/debian_version ] && syslog_file=/var/log/syslog
+    cat <<EOF
   Control:  service epiphany-webkit-debug {status|stop|start|restart|reload|pause}
-  Logs:     journalctl -t epiphany-webkit-debug -f   (or /var/log/messages)
+  Logs:     journalctl -t epiphany-webkit-debug -f   (or $syslog_file)
 EOF
 fi
 echo "  Remove:   $SRC_DIR/uninstall.sh  [--purge]"
